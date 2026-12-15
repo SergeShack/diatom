@@ -6,7 +6,7 @@
  * is as it is and what was measured there. What differs here:
  *
  *   - the panel: the RG353VS's is 640x480 as mounted, the RG ARC-D's 480x640
- *     and turned, as the Pixel 2's is. Told by the panel's own mode.
+ *     and turned, the other way from the Pixel 2's. Told by the panel's own mode.
  *   - the buttons: MENU is the Function key, on an input device of its own
  *     (adc-keys), and the left stick works as the d-pad.
  *   - the backlight's scale.
@@ -249,11 +249,9 @@ static bool     g_input_debug;
 
 /* Kernel code -> Diatom button.
  *
- * On the RG353VS the codes are by position, as on an SNES pad: the A cap is on
- * the right and sends EAST, B at the bottom SOUTH. On the RG ARC-D the A cap
- * sends BTN_A, which is SOUTH, and B BTN_B, EAST, so there the two are
- * exchanged (input_scan; it is the one with a C button). Its C and Z are R1 and
- * L1 over again, which is where the Saturn core has them. Function is BTN_BACK
+ * The A cap sends EAST and B SOUTH, on both devices: pressed and read on an RG
+ * ARC-D 2026-12-15, whose device tree has the two the other way round. Its C
+ * and Z are R1 and L1 over again, which is where the Saturn core has them. Function is BTN_BACK
  * in the device tree, and is MENU. */
 static struct { int code; int btn; } keymap[] = {
 	{ BTN_EAST,       DIATOM_BTN_A },     { BTN_SOUTH,      DIATOM_BTN_B },
@@ -344,13 +342,7 @@ static void input_scan(void)
 		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
 		ioctl(fd, EVIOCGBIT(EV_SW, sizeof sw), sw);
 		ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_), abs_);
-		if (g_pad_fd < 0 && BIT_IS_SET(keys, BTN_SOUTH)) {
-			g_pad_fd = fd;
-			if (BIT_IS_SET(keys, BTN_C)) {          /* the RG ARC-D */
-				keymap[0].code = BTN_SOUTH;
-				keymap[1].code = BTN_EAST;
-			}
-		}
+		if (g_pad_fd < 0 && BIT_IS_SET(keys, BTN_SOUTH))          g_pad_fd = fd;
 		else if (g_home_fd < 0 && BIT_IS_SET(keys, BTN_BACK))           g_home_fd = fd;
 		else if (g_stick_fd < 0 && BIT_IS_SET(abs_, ABS_X))             g_stick_fd = fd;
 		else if (g_keys_fd < 0 && BIT_IS_SET(keys, KEY_VOLUMEUP))       g_keys_fd = fd;
@@ -588,14 +580,14 @@ static GLuint link_program(const char *fragment)
 }
 
 /* A rect in SURFACE coordinates (landscape, y down) to clip space on the
- * target being drawn. On a turned panel the picture turns 90 degrees
- * counter-clockwise, as on the Pixel 2, whose panel reports the same rotation
- * as the RG ARC-D's: landscape (x, y) lands on portrait (y, W - x). For a
+ * target being drawn. On a turned panel, the RG ARC-D's, the picture turns 90
+ * degrees clockwise: landscape (x, y) lands on portrait (H - y, x). The Pixel
+ * 2's turns the other way, though both panels report the same rotation. For a
  * capture the target is the surface itself and nothing turns. */
 static void to_clip(float x, float y, bool turned, float *out)
 {
 	if (turned) {
-		float px = y, py = (float)g_surface_w - x;
+		float px = (float)g_surface_h - y, py = x;
 		out[0] = px / (float)g_panel_w * 2.0f - 1.0f;
 		out[1] = 1.0f - py / (float)g_panel_h * 2.0f;
 	} else {
