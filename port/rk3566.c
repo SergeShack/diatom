@@ -268,7 +268,8 @@ static struct { int code; int btn; } keymap[] = {
 /* The left stick as a d-pad: pushed past half of its way from the middle of
  * its range, and let go of again below 40%, so a thumb resting at the edge
  * doesn't flicker. The middle of the range rather than where it rests: at rest
- * the RG353VS's read 495 and 539 of 22 to 1023 (2026-12-15). */
+ * the RG353VS's read 495 and 539 of 22 to 1023 (2026-12-15). The RG
+ * ARC-D has no stick, and its touchscreen, which has an ABS_X too, is not one. */
 static struct { int mid, half; } g_axis[2];   /* ABS_X, ABS_Y */
 
 static void stick_axis(int axis, int value)
@@ -344,7 +345,8 @@ static void input_scan(void)
 		ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_), abs_);
 		if (g_pad_fd < 0 && BIT_IS_SET(keys, BTN_SOUTH))          g_pad_fd = fd;
 		else if (g_home_fd < 0 && BIT_IS_SET(keys, BTN_BACK))           g_home_fd = fd;
-		else if (g_stick_fd < 0 && BIT_IS_SET(abs_, ABS_X))             g_stick_fd = fd;
+		else if (g_stick_fd < 0 && BIT_IS_SET(abs_, ABS_X) &&
+		         !BIT_IS_SET(keys, BTN_TOUCH))                          g_stick_fd = fd;
 		else if (g_keys_fd < 0 && BIT_IS_SET(keys, KEY_VOLUMEUP))       g_keys_fd = fd;
 		else if (g_jack_fd < 0 && BIT_IS_SET(sw, SW_HEADPHONE_INSERT))  g_jack_fd = fd;
 		else kept = false;
