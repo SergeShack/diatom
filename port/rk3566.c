@@ -252,8 +252,9 @@ static bool     g_input_debug;
  * On the RG353VS the codes are by position, as on an SNES pad: the A cap is on
  * the right and sends EAST, B at the bottom SOUTH. On the RG ARC-D the A cap
  * sends BTN_A, which is SOUTH, and B BTN_B, EAST, so there the two are
- * exchanged (input_scan; it is the one with a C button). C and Z have no
- * button here yet. Function is BTN_BACK in the device tree, and is MENU. */
+ * exchanged (input_scan; it is the one with a C button). Its C and Z are R1 and
+ * L1 over again, which is where the Saturn core has them. Function is BTN_BACK
+ * in the device tree, and is MENU. */
 static struct { int code; int btn; } keymap[] = {
 	{ BTN_EAST,       DIATOM_BTN_A },     { BTN_SOUTH,      DIATOM_BTN_B },
 	{ BTN_DPAD_UP,    DIATOM_BTN_UP },    { BTN_DPAD_DOWN,  DIATOM_BTN_DOWN },
@@ -262,6 +263,7 @@ static struct { int code; int btn; } keymap[] = {
 	{ BTN_TL,         DIATOM_BTN_L1 },    { BTN_TR,         DIATOM_BTN_R1 },
 	{ BTN_TL2,        DIATOM_BTN_L2 },    { BTN_TR2,        DIATOM_BTN_R2 },
 	{ BTN_SELECT,     DIATOM_BTN_SELECT },{ BTN_START,      DIATOM_BTN_START },
+	{ BTN_C,          DIATOM_BTN_R1 },    { BTN_Z,          DIATOM_BTN_L1 },
 	{ BTN_BACK,       DIATOM_BTN_MENU },
 };
 
