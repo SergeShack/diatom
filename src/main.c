@@ -652,6 +652,16 @@ static bool take_pause_request(void)
 	return v;
 }
 
+/* `DISC index=I count=N`, I from 1: before every PAUSED, and the answer to
+ * `DISC` and `SETDISC`. N is 1 for a game on one disc, 0 for a cartridge. */
+static void disc_emit(void)
+{
+	int n = diatom_disc_count(g_core);
+
+	diatom_proto_send("DISC\tindex=%d\tcount=%d",
+	                  n ? diatom_disc_index(g_core) + 1 : 0, n);
+}
+
 static bool menu_pause(const diatom_session *sn)
 {
 	/* The pause preview goes out BEFORE PAUSED, so by the time the launcher
@@ -659,6 +669,8 @@ static bool menu_pause(const diatom_session *sn)
 	 * is already on disk. The order is the contract. */
 	if (sn->preview && write_preview(sn->preview))
 		diatom_proto_send("PREVIEW\tpath=%s", sn->preview);
+	/* Nor does the launcher's menu have to ask about discs */
+	disc_emit();
 
 	/* The same handover as EXIT, and the same requirement: nothing in flight
 	 * before the launcher starts drawing. This was a 20ms sleep, which is a
@@ -1114,6 +1126,12 @@ static bool state_plane_msg(const diatom_msg *m)
 		diatom_proto_send(show_overlay(m->path, (unsigned)m->count)
 		                  ? "OVERLAID" : "ERROR\tcode=bad_overlay\tmsg=%s",
 		                  m->path);
+		return true;
+	case DIATOM_MSG_DISC:    disc_emit(); return true;
+	case DIATOM_MSG_SETDISC:
+		if (!diatom_disc_set(g_core, m->index - 1, false))
+			diatom_port_log(DIATOM_LOG_WARN, "disc: not changed");
+		disc_emit();
 		return true;
 	case DIATOM_MSG_CHEEVOS: diatom_cheevos_emit(); return true;
 	case DIATOM_MSG_SETCHEEVOS:
@@ -1593,6 +1611,7 @@ static int run_session_inner(const diatom_session *sn)
 		}
 
 		diatom_save_tick();
+		diatom_disc_tick(g_core);
 
 		if (diatom_proto_active()) {
 			diatom_msg m;

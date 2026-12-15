@@ -41,6 +41,10 @@ typedef struct {
 	 * again. See diatom_env_pixfmt_settle. */
 	diatom_pixfmt pixfmt;
 	bool          pixfmt_known;
+	/* Its disc drive, for a game on several discs. Kept for the same reason:
+	 * a core says it once, when it is opened or first started. */
+	struct retro_disk_control_callback disk;
+	bool          disk_known;
 
 	void   (*set_environment)(retro_environment_t);
 	void   (*set_video_refresh)(retro_video_refresh_t);
@@ -93,6 +97,18 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps);
  * time. */
 void diatom_env_pixfmt_begin(void);
 void diatom_env_pixfmt_settle(diatom_core *c);
+
+/* Discs (src/env.c). begin before a core can declare its drive, take after. */
+void diatom_disc_begin(void);
+void diatom_disc_take(diatom_core *c);
+int  diatom_disc_count(const diatom_core *c);      /* 0 without a drive */
+int  diatom_disc_index(const diatom_core *c);      /* from 0 */
+/* With the tray left open for a moment, which is how a game sees the disc
+ * change; diatom_disc_tick, once a frame, closes it. At once for a state, which
+ * has to find its own disc in. */
+bool diatom_disc_set(diatom_core *c, int index, bool at_once);
+void diatom_disc_tick(diatom_core *c);
+void diatom_disc_close(diatom_core *c);
 bool diatom_env_geometry_changed(void);
 bool diatom_env_new_geometry(int *w, int *h, double *aspect);   /* consumes the flag */
 
@@ -162,6 +178,8 @@ typedef enum {
 	DIATOM_MSG_SETDISPLAY, /* set them: `dmode`, `dfilter` */
 	DIATOM_MSG_OVERLAY,    /* composite `path` over the game for `count` ms */
 	DIATOM_MSG_CHEEVOS,    /* report the achievement set and what has fired */
+	DIATOM_MSG_DISC,       /* which disc is in, of how many */
+	DIATOM_MSG_SETDISC,    /* put in disc `index` */
 	DIATOM_MSG_SETCHEEVOS, /* load a set from `path`; empty unloads */
 	DIATOM_MSG_AUDIO,      /* report where sound is going */
 	DIATOM_MSG_SETAUDIO,   /* send it to `device`; empty means the default */

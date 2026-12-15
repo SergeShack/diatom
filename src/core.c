@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cheevos.h"
 #include "diatom.h"
@@ -216,6 +217,20 @@ static bool read_file(const char *path, void **out, size_t *len)
 	return true;
 }
 
+/* Whether the core lists zip among the files it opens */
+static bool takes_zip(const struct retro_system_info *si)
+{
+	const char *p = si->valid_extensions;
+
+	while (p && *p) {
+		size_t n = strcspn(p, "|");
+
+		if (n == 3 && !strncasecmp(p, "zip", 3)) return true;
+		p += n + (p[n] == '|');
+	}
+	return false;
+}
+
 bool diatom_core_start(diatom_core *c, const char *rom_path)
 {
 	struct retro_system_info si;
@@ -234,6 +249,8 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 	/* Same reason, one declaration further: forget the last game's pixel
 	 * format so this load's silence can be told from its agreement. */
 	diatom_env_pixfmt_begin();
+
+	diatom_disc_begin();
 
 	if (!c->initialized) {
 		double t0 = dbg_now_ms();
@@ -264,8 +281,12 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 	 * cores unzip for themselves, and the first real launcher found that out
 	 * on the first game it handed over. One entry per archive (the largest);
 	 * a need_fullpath core gets the extraction as a tmpfs file, since it
-	 * wants to read from disk, and everything else gets the buffer. */
-	if (diatom_zip_is(rom_path)) {
+	 * wants to read from disk, and everything else gets the buffer.
+	 *
+	 * Except a core that reads archives itself and wants the path: a Saturn
+	 * disc in a zip is a cue sheet and its tracks, where the largest entry
+	 * alone is a track of no use. */
+	if (diatom_zip_is(rom_path) && !(si.need_fullpath && takes_zip(&si))) {
 		char inner[512];
 
 		if (!diatom_zip_load(rom_path, &data, &len, inner, sizeof inner)) {
@@ -317,6 +338,7 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 		return false;
 	}
 	c->game_loaded = true;
+	diatom_disc_take(c);
 	/* Before the first frame can be presented, and after the core has had
 	 * every chance to speak: whatever it declared is this core's, and its
 	 * silence means it is still what it said the first time. */
@@ -334,6 +356,7 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 void diatom_core_stop(diatom_core *c)
 {
 	if (c->game_loaded) {
+		diatom_disc_close(c);
 		c->unload_game();
 		c->game_loaded = false;
 	}

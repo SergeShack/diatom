@@ -50,6 +50,15 @@ struct state_header {
 	char     core_version[32];
 };
 
+/* After the payload, only for a game on several discs: which one was in, as a
+ * game started again has its first in. A state without it is read as before,
+ * and a Diatom that doesn't know it stops at the payload's end. */
+#define DISC_MAGIC "DISC"
+struct state_disc {
+	char     magic[4];
+	uint32_t index;
+};
+
 static char        g_sram_path[1024];
 static uint8_t    *g_sram;        /* the core's buffer; the core owns it */
 static uint8_t    *g_shadow;      /* what we last handed to the writer */
@@ -257,6 +266,8 @@ bool diatom_state_save(diatom_core *c, const char *path)
 	uint8_t *buf;
 	size_t   n;
 	bool     ok;
+	struct state_disc disc;
+	size_t   extra = diatom_disc_count(c) > 1 ? sizeof disc : 0;
 
 	if (!c->serialize_size || !c->serialize || !path) return false;
 
@@ -267,7 +278,7 @@ bool diatom_state_save(diatom_core *c, const char *path)
 	n = c->serialize_size();
 	if (!n) { logf_(DIATOM_LOG_ERROR, "state: core reports no state"); return false; }
 
-	buf = malloc(sizeof h + n);
+	buf = malloc(sizeof h + n + extra);
 	if (!buf) return false;
 
 	memset(&h, 0, sizeof h);
@@ -286,8 +297,13 @@ bool diatom_state_save(diatom_core *c, const char *path)
 		return false;
 	}
 	memcpy(buf, &h, sizeof h);
+	if (extra) {
+		memcpy(disc.magic, DISC_MAGIC, sizeof disc.magic);
+		disc.index = (uint32_t)diatom_disc_index(c);
+		memcpy(buf + sizeof h + n, &disc, sizeof disc);
+	}
 
-	ok = write_atomic(path, buf, sizeof h + n);
+	ok = write_atomic(path, buf, sizeof h + n + extra);
 	free(buf);
 	if (ok) logf_(DIATOM_LOG_INFO, "state: wrote %zu bytes to %s", n, path);
 	return ok;
@@ -347,6 +363,7 @@ bool diatom_state_load(diatom_core *c, const char *path)
 {
 	struct state_header h;
 	struct retro_system_info si;
+	struct state_disc disc;
 	uint8_t *buf;
 	FILE    *f;
 	bool     ok;
@@ -386,6 +403,11 @@ bool diatom_state_load(diatom_core *c, const char *path)
 		free(buf); fclose(f);
 		return false;
 	}
+	/* Its disc first, so the state finds the one it was made with */
+	if (fread(&disc, 1, sizeof disc, f) == sizeof disc &&
+	    memcmp(disc.magic, DISC_MAGIC, sizeof disc.magic) == 0 &&
+	    !diatom_disc_set(c, (int)disc.index, true))
+		logf_(DIATOM_LOG_WARN, "state: disc %u isn't there", disc.index + 1);
 	fclose(f);
 
 	ok = c->unserialize(buf, h.payload);

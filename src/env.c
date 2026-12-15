@@ -20,6 +20,14 @@
 
 static void capture_descriptors(const struct retro_input_descriptor *d);
 
+/* The drive a core has just declared. Per thread: the premap opens cores on a
+ * thread of its own, while a game may be starting on the main one. */
+static __thread struct retro_disk_control_callback t_disk;
+static __thread bool t_disk_said;
+static int g_tray_frames;          /* frames until the tray closes; 0: it is closed */
+#define TRAY_FRAMES 60             /* a second open: a game polls the drive, and not
+                                    * every frame */
+
 static diatom_policy    *g_policy;
 static diatom_port_caps *g_caps;
 static bool              g_geometry_dirty;
@@ -320,6 +328,33 @@ static bool env_cb(unsigned cmd, void *data)
 		/* Recorded rather than ignored: such a core is loaded with
 		 * retro_load_game(NULL), and passing it a path instead fails. */
 		g_policy->supports_no_game = data ? *(const bool *)data : true;
+		return true;
+
+	/* ---- discs ----------------------------------------------------------- */
+	case MASK(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION):
+		*(unsigned *)data = 1;
+		return true;
+	case MASK(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE):
+		if (data) {
+			t_disk = *(const struct retro_disk_control_callback *)data;
+			t_disk_said = true;
+		}
+		return true;
+	case MASK(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE):
+		/* Its first seven are the plain one's, in the same order. The rest,
+		 * labels and a first disc, Diatom has no use for. */
+		if (data) {
+			const struct retro_disk_control_ext_callback *x = data;
+
+			t_disk.set_eject_state     = x->set_eject_state;
+			t_disk.get_eject_state     = x->get_eject_state;
+			t_disk.get_image_index     = x->get_image_index;
+			t_disk.set_image_index     = x->set_image_index;
+			t_disk.get_num_images      = x->get_num_images;
+			t_disk.replace_image_index = x->replace_image_index;
+			t_disk.add_image_index     = x->add_image_index;
+			t_disk_said = true;
+		}
 		return true;
 
 	/* ---- misc ------------------------------------------------------------ */
@@ -744,4 +779,67 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps)
 	c->set_audio_sample_batch(cb_audio_batch);
 	c->set_input_poll(cb_input_poll);
 	c->set_input_state(cb_input_state);
+}
+
+/* ---- discs ---------------------------------------------------------------- */
+
+void diatom_disc_begin(void)
+{
+	t_disk_said = false;
+}
+
+void diatom_disc_take(diatom_core *c)
+{
+	if (!t_disk_said) return;      /* said nothing: what it said before stands */
+	c->disk = t_disk;
+	c->disk_known = c->disk.set_eject_state && c->disk.set_image_index &&
+	                c->disk.get_image_index && c->disk.get_num_images;
+	t_disk_said = false;
+}
+
+int diatom_disc_count(const diatom_core *c)
+{
+	return c && c->disk_known && c->game_loaded ? (int)c->disk.get_num_images() : 0;
+}
+
+int diatom_disc_index(const diatom_core *c)
+{
+	return diatom_disc_count(c) ? (int)c->disk.get_image_index() : 0;
+}
+
+bool diatom_disc_set(diatom_core *c, int index, bool at_once)
+{
+	char msg[80];
+
+	if (index < 0 || index >= diatom_disc_count(c)) return false;
+	if (index == diatom_disc_index(c)) return true;
+
+	/* A core takes another disc only while the tray is open */
+	if (!g_tray_frames && !c->disk.set_eject_state(true)) return false;
+	g_tray_frames = TRAY_FRAMES;
+	if (!c->disk.set_image_index((unsigned)index)) {
+		g_tray_frames = 1;         /* closed on the disc that was in */
+		return false;
+	}
+	if (at_once) {
+		g_tray_frames = 0;
+		if (!c->disk.set_eject_state(false)) return false;
+	}
+	snprintf(msg, sizeof msg, "disc: %d of %d", index + 1, diatom_disc_count(c));
+	diatom_port_log(DIATOM_LOG_INFO, msg);
+	return true;
+}
+
+void diatom_disc_tick(diatom_core *c)
+{
+	if (!g_tray_frames || --g_tray_frames) return;
+	if (c->disk_known && !c->disk.set_eject_state(false))
+		diatom_port_log(DIATOM_LOG_WARN, "disc: the core could not read it");
+}
+
+/* The game is ending: its tray, if open, is not the next game's */
+void diatom_disc_close(diatom_core *c)
+{
+	(void)c;
+	g_tray_frames = 0;
 }
