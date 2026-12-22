@@ -1627,6 +1627,12 @@ static void ext_close(struct ext_pad *e)
 	close(e->fd);
 	e->fd = -1;
 	e->buttons = e->hat = e->stick = 0;
+	/* And look again at the next poll. A pad that drops and comes back
+	 * gets the same event number, and so the same device number: seen
+	 * before this one read as gone, it was taken for the one still open,
+	 * and /dev/input did not change again after. On the RG353VS the pad
+	 * was back in TortOS's menu and dead in the game */
+	g_input_dir.tv_sec = g_input_dir.tv_nsec = 0;
 	port_logf(DIATOM_LOG_INFO, "rk3566: a gamepad went");
 }
 
