@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "diatom_port.h"
@@ -1505,6 +1506,184 @@ static void poll_stick(void)
 		}
 }
 
+/* ---------- gamepads that come and go -------------------------------------- */
+
+/* A Bluetooth or USB gamepad, added to the device's own as the same player:
+ * its buttons and the device's are one set, as if either were the other. Its
+ * buttons by position, as Linux names a gamepad's, which is where they are on
+ * this one: the one at the bottom is B, at the right A. Its d-pad is a hat on
+ * most, its left stick a d-pad as the device's is, and its Home (PS, Guide)
+ * MENU. Found when /dev/input changes, not by polling the devices, and gone
+ * with everything it held when it reads as gone, so a pad switched off
+ * mid-press leaves nothing held. */
+#define EXT_MAX 4
+static struct ext_pad {
+	int      fd;
+	dev_t    dev;
+	uint32_t buttons, hat, stick;
+	struct { int mid, half; } axis[2];
+	bool     generic;   /* hid-generic's: its buttons in HID order */
+} g_ext[EXT_MAX] = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } };
+static struct timespec g_input_dir;   /* /dev/input's mtime, as last seen */
+
+static dev_t fd_dev(int fd)
+{
+	struct stat st;
+
+	return fd >= 0 && fstat(fd, &st) == 0 ? st.st_rdev : 0;
+}
+
+static bool dev_open(dev_t d)
+{
+	const int own[] = { g_pad_fd, g_home_fd, g_stick_fd, g_keys_fd, g_jack_fd };
+	size_t i;
+
+	for (i = 0; i < sizeof own / sizeof own[0]; i++)
+		if (own[i] >= 0 && fd_dev(own[i]) == d) return true;
+	for (i = 0; i < EXT_MAX; i++)
+		if (g_ext[i].fd >= 0 && g_ext[i].dev == d) return true;
+	return false;
+}
+
+/* hid-generic numbers a pad's buttons as its report does, and on the pads it
+ * gets - Android ones, Xbox-lettered - that is the letters'
+ * order: A, B, C, X, Y. A at the bottom and B at the right land where Linux
+ * puts them, but X, at the left, comes as BTN_NORTH and Y, at the top, as
+ * BTN_WEST. By position here, as the device's own: swapped back. The other
+ * drivers (hid-playstation, hid-nintendo, ...) name them by position already */
+static bool ext_generic(int i)
+{
+	char p[64], l[128];
+	ssize_t n;
+
+	snprintf(p, sizeof p, "/sys/class/input/event%d/device/device/driver", i);
+	if ((n = readlink(p, l, sizeof l - 1)) <= 0) return false;
+	l[n] = '\0';
+	return strstr(l, "/hid-generic") != NULL;
+}
+
+/* The code a key is taken as, and the key a code is read from: one swap */
+static int ext_code(const struct ext_pad *e, int code)
+{
+	if (!e->generic) return code;
+	if (code == BTN_NORTH) return BTN_WEST;
+	if (code == BTN_WEST)  return BTN_NORTH;
+	return code;
+}
+
+static void ext_resync(struct ext_pad *e)
+{
+	unsigned long keys[NLONGS(KEY_MAX)];
+	struct input_absinfo info;
+	size_t k;
+	int a;
+
+	e->buttons = e->hat = e->stick = 0;
+	memset(keys, 0, sizeof keys);
+	if (ioctl(e->fd, EVIOCGKEY(sizeof keys), keys) == 0)
+		for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++)
+			if (BIT_IS_SET(keys, ext_code(e, keymap[k].code)))
+				e->buttons |= DIATOM_BIT(keymap[k].btn);
+	for (a = 0; a < 2; a++) {
+		e->axis[a].half = 0;
+		if (ioctl(e->fd, EVIOCGABS(a == 0 ? ABS_X : ABS_Y), &info) < 0) continue;
+		e->axis[a].mid  = (info.minimum + info.maximum) / 2;
+		e->axis[a].half = abs(info.maximum - info.minimum) / 2;
+	}
+}
+
+static void ext_scan(void)
+{
+	unsigned long keys[NLONGS(KEY_MAX)];
+	struct stat st;
+	char path[32], name[64];
+	int i, fd, slot;
+
+	if (stat("/dev/input", &st) != 0) return;
+	if (st.st_mtim.tv_sec == g_input_dir.tv_sec && st.st_mtim.tv_nsec == g_input_dir.tv_nsec)
+		return;
+	g_input_dir = st.st_mtim;
+	for (i = 0; i < 32; i++) {
+		snprintf(path, sizeof path, "/dev/input/event%d", i);
+		if (stat(path, &st) != 0 || dev_open(st.st_rdev)) continue;
+		for (slot = 0; slot < EXT_MAX && g_ext[slot].fd >= 0; slot++) { }
+		if (slot == EXT_MAX) return;
+		if ((fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) < 0) continue;
+		memset(keys, 0, sizeof keys);
+		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+		if (!BIT_IS_SET(keys, BTN_SOUTH)) { close(fd); continue; }
+		g_ext[slot].fd = fd;
+		g_ext[slot].dev = st.st_rdev;
+		g_ext[slot].generic = ext_generic(i);
+		ext_resync(&g_ext[slot]);
+		name[0] = '\0';
+		ioctl(fd, EVIOCGNAME(sizeof name), name);
+		port_logf(DIATOM_LOG_INFO, "rk3566: gamepad \"%s\" (event%d) as player 1", name, i);
+	}
+}
+
+static void ext_close(struct ext_pad *e)
+{
+	close(e->fd);
+	e->fd = -1;
+	e->buttons = e->hat = e->stick = 0;
+	port_logf(DIATOM_LOG_INFO, "rk3566: a gamepad went");
+}
+
+static void ext_poll(struct ext_pad *e)
+{
+	struct input_event ev[32];
+	ssize_t n;
+	size_t i, k;
+
+	while ((n = read(e->fd, ev, sizeof ev)) > 0)
+		for (i = 0; i < (size_t)n / sizeof ev[0]; i++) {
+			const struct input_event *v = &ev[i];
+
+			if (v->type == EV_SYN && v->code == SYN_DROPPED) { ext_resync(e); continue; }
+			if (v->type == EV_KEY && v->value != 2) {
+				uint32_t b = 0;
+
+				if (v->code == BTN_MODE) b = DIATOM_BIT(DIATOM_BTN_MENU);
+				for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++)
+					if (keymap[k].code == ext_code(e, v->code) && keymap[k].code != BTN_BACK)
+						b |= DIATOM_BIT(keymap[k].btn);
+				if (v->value) e->buttons |= b; else e->buttons &= ~b;
+			} else if (v->type == EV_ABS && (v->code == ABS_HAT0X || v->code == ABS_HAT0Y)) {
+				int x = v->code == ABS_HAT0X;
+				uint32_t neg = DIATOM_BIT(x ? DIATOM_BTN_LEFT : DIATOM_BTN_UP);
+				uint32_t pos = DIATOM_BIT(x ? DIATOM_BTN_RIGHT : DIATOM_BTN_DOWN);
+
+				e->hat &= ~(neg | pos);
+				if (v->value < 0) e->hat |= neg;
+				if (v->value > 0) e->hat |= pos;
+			} else if (v->type == EV_ABS && (v->code == ABS_X || v->code == ABS_Y)) {
+				int a = v->code == ABS_Y;
+				uint32_t neg = DIATOM_BIT(a ? DIATOM_BTN_UP : DIATOM_BTN_LEFT);
+				uint32_t pos = DIATOM_BIT(a ? DIATOM_BTN_DOWN : DIATOM_BTN_RIGHT);
+				int off = (v->value - e->axis[a].mid) * 100;
+				int on = e->axis[a].half * 50, out = e->axis[a].half * 40;
+
+				if (e->axis[a].half <= 0) continue;
+				if (off <= -on)      e->stick |= neg;
+				else if (off > -out) e->stick &= ~neg;
+				if (off >= on)       e->stick |= pos;
+				else if (off < out)  e->stick &= ~pos;
+			}
+		}
+	if (n < 0 && errno != EAGAIN) ext_close(e);    /* ENODEV: it went */
+}
+
+static uint32_t ext_state(void)
+{
+	uint32_t s = 0;
+	int i;
+
+	for (i = 0; i < EXT_MAX; i++)
+		if (g_ext[i].fd >= 0) s |= g_ext[i].buttons | g_ext[i].hat | g_ext[i].stick;
+	return s;
+}
+
 void diatom_port_input_poll(void)
 {
 	struct input_event ev[32];
@@ -1517,6 +1696,9 @@ void diatom_port_input_poll(void)
 	poll_buttons(g_home_fd);
 	poll_buttons(g_pad_fd);
 	poll_stick();
+	ext_scan();
+	for (i = 0; i < EXT_MAX; i++)
+		if (g_ext[i].fd >= 0) ext_poll(&g_ext[i]);
 
 	/* The volume keys are level keys, never reported as buttons and never
 	 * sent to a core. With MENU held they are brightness instead, the
@@ -1543,7 +1725,7 @@ void diatom_port_input_poll(void)
 	}
 }
 
-uint32_t diatom_port_input_state(void) { return g_buttons | g_stick; }
+uint32_t diatom_port_input_state(void) { return g_buttons | g_stick | ext_state(); }
 
 void diatom_port_input_reset(void)
 {
@@ -1555,6 +1737,11 @@ void diatom_port_input_reset(void)
 	while (g_keys_fd >= 0 && read(g_keys_fd, ev, sizeof ev) > 0) { }
 	memset(g_level_key, 0, sizeof g_level_key);
 	pad_resync();
+	for (int i = 0; i < EXT_MAX; i++)
+		if (g_ext[i].fd >= 0) {
+			while (read(g_ext[i].fd, ev, sizeof ev) > 0) { }
+			ext_resync(&g_ext[i]);
+		}
 }
 
 /* ---------- levels: the hardware under them --------------------------------- */
