@@ -40,9 +40,10 @@ its Buildroot builds Diatom for the TrimUI Brick and the GKD Pixel 2 with its
 own compiler and SDL2 (`PORT=brick` or `PORT=pixel2`, SDL2 found with
 pkg-config), from this working tree.
 
-This fork adds `PORT=rk3566`, for the Anbernic RG353VS and RG ARC-D, a seventh
-core there, Yabanjin for the Saturn, and changing the disc of a game on
-several.
+This fork adds `PORT=rk3566`, for the Anbernic RG353VS and RG ARC-D, two more
+cores there, Yabanjin for the Saturn and PCSX ReARMed for the PlayStation,
+changing the disc of a game on several, and sticks for a core that has a
+DualShock.
 
 `make check` is not advice. It fails on a port including `libretro.h`,
 on documented core measurements describing binaries the

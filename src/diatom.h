@@ -45,6 +45,8 @@ typedef struct {
 	 * a core says it once, when it is opened or first started. */
 	struct retro_disk_control_callback disk;
 	bool          disk_known;
+	/* The pad it has with two sticks, a DualShock, or 0. Said once too. */
+	unsigned      stick_pad;
 
 	void   (*set_environment)(retro_environment_t);
 	void   (*set_video_refresh)(retro_video_refresh_t);
@@ -97,6 +99,10 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps);
  * time. */
 void diatom_env_pixfmt_begin(void);
 void diatom_env_pixfmt_settle(diatom_core *c);
+
+/* Player 1's pad (src/env.c): the core's one with sticks where it has one and
+ * the device does too, and the plain joypad otherwise. After the game loads. */
+void diatom_env_pad_set(diatom_core *c);
 
 /* Discs (src/env.c). begin before a core can declare its drive, take after. */
 void diatom_disc_begin(void);

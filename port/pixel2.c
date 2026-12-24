@@ -1486,6 +1486,10 @@ void diatom_port_input_poll(void)
 
 uint32_t diatom_port_input_state(void) { return g_buttons; }
 
+/* Digital only here */
+bool diatom_port_input_sticks(int16_t axes[4]) { memset(axes, 0, 4 * sizeof *axes); return false; }
+void diatom_port_input_sticks_use(bool on) { (void)on; }
+
 void diatom_port_input_reset(void)
 {
 	struct input_event ev[32];

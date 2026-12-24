@@ -62,7 +62,8 @@ typedef struct {
 	bool present_blocks;        /* does present() wait for vblank? */
 } diatom_port_caps;
 
-/* Canonical Diatom buttons. Digital only, no analog axes anywhere.
+/* Canonical Diatom buttons. Digital only: the sticks, for the core that asks,
+ * are diatom_port_input_sticks().
  * Bit positions within diatom_port_input_state(). Deliberately NOT libretro's
  * RETRO_DEVICE_ID_JOYPAD_*: the near-identity mapping is what keeps libretro.h
  * out of the port. Device quirks - the Brick reporting its front keys as
@@ -242,6 +243,15 @@ void diatom_port_audio_get(char *out, size_t cap);
 
 void     diatom_port_input_poll(void);
 uint32_t diatom_port_input_state(void);
+
+/* The sticks, for a core with a pad that has them: left x and y, right x and
+ * y, -32768 to 32767, right and down positive, all 0 at rest. False when there
+ * is none, which is every port but the RK3566's. */
+bool     diatom_port_input_sticks(int16_t axes[4]);
+
+/* Whether the core reads the sticks. While it does, the left one is no longer
+ * the d-pad as well in diatom_port_input_state(). */
+void     diatom_port_input_sticks_use(bool on);
 
 /* Called when a pause ends, before the next poll. While paused nothing polls,
  * and the launcher's menu was time somebody spent pressing buttons: a port

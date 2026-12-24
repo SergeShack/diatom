@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -246,6 +247,7 @@ static int      g_keys_fd = -1;     /* the volume keys: "gpio-keys-vol" */
 static int      g_jack_fd = -1;     /* the codec's jack switch */
 static uint32_t g_buttons;
 static uint32_t g_stick;            /* the left stick, as d-pad buttons */
+static bool     g_sticks_used;      /* the core reads them: not the d-pad too */
 static bool     g_input_debug;
 
 /* Kernel code -> Diatom button.
@@ -1686,7 +1688,8 @@ static uint32_t ext_state(void)
 	int i;
 
 	for (i = 0; i < EXT_MAX; i++)
-		if (g_ext[i].fd >= 0) s |= g_ext[i].buttons | g_ext[i].hat | g_ext[i].stick;
+		if (g_ext[i].fd >= 0)
+			s |= g_ext[i].buttons | g_ext[i].hat | (g_sticks_used ? 0 : g_ext[i].stick);
 	return s;
 }
 
@@ -1731,7 +1734,80 @@ void diatom_port_input_poll(void)
 	}
 }
 
-uint32_t diatom_port_input_state(void) { return g_buttons | g_stick | ext_state(); }
+uint32_t diatom_port_input_state(void)
+{
+	return g_buttons | (g_sticks_used ? 0 : g_stick) | ext_state();
+}
+
+/* ---------- the sticks, for a core that reads them -------------------------- */
+
+/* One axis of a device, -1 to 1 from the middle of its range, as it is now */
+static bool axis_read(int fd, int code, float *out)
+{
+	struct input_absinfo info;
+	float half;
+
+	if (ioctl(fd, EVIOCGABS(code), &info) < 0 || info.maximum == info.minimum) return false;
+	half = abs(info.maximum - info.minimum) / 2.0f;
+	*out = (info.value - (info.minimum + info.maximum) / 2.0f) / half;
+	return true;
+}
+
+/* A stick: nothing in the first 15% of its way, where a worn one rests, and
+ * all of it by 90%, which one that stops short of its range still reaches */
+static bool stick_read(int fd, int cx, int cy, int16_t out[2])
+{
+	float x, y, len, k;
+
+	if (!axis_read(fd, cx, &x) || !axis_read(fd, cy, &y)) return false;
+	len = sqrtf(x * x + y * y);
+	k = len <= 0.15f ? 0.0f : (len - 0.15f) / 0.75f / len;
+	x *= k;
+	y *= k;
+	out[0] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, x)) * 32767.0f);
+	out[1] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, y)) * 32767.0f);
+	return true;
+}
+
+/* A device's two. The right one is RX and RY, or Z and RZ on a pad with no RX,
+ * where some have it: with RX, Z is a trigger. */
+static bool sticks_read(int fd, int16_t axes[4])
+{
+	unsigned long abs_[NLONGS(ABS_MAX)];
+	bool rx;
+
+	memset(abs_, 0, sizeof abs_);
+	if (fd < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_), abs_) < 0) return false;
+	if (!BIT_IS_SET(abs_, ABS_X) || !stick_read(fd, ABS_X, ABS_Y, axes)) return false;
+	rx = BIT_IS_SET(abs_, ABS_RX);
+	if (rx || BIT_IS_SET(abs_, ABS_RZ))
+		stick_read(fd, rx ? ABS_RX : ABS_Z, rx ? ABS_RY : ABS_RZ, axes + 2);
+	return true;
+}
+
+/* The device's own and a gamepad's are one pair, as their buttons are one set:
+ * whichever is pushed further */
+bool diatom_port_input_sticks(int16_t axes[4])
+{
+	bool any = false;
+	int i, s;
+
+	memset(axes, 0, 4 * sizeof *axes);
+	for (i = -1; i < EXT_MAX; i++) {
+		int16_t a[4] = { 0 };
+
+		if (!sticks_read(i < 0 ? g_stick_fd : g_ext[i].fd, a)) continue;
+		any = true;
+		for (s = 0; s < 4; s += 2)
+			if (abs(a[s]) + abs(a[s + 1]) > abs(axes[s]) + abs(axes[s + 1])) {
+				axes[s] = a[s];
+				axes[s + 1] = a[s + 1];
+			}
+	}
+	return any;
+}
+
+void diatom_port_input_sticks_use(bool on) { g_sticks_used = on; }
 
 void diatom_port_input_reset(void)
 {

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cheevos.h"
 #include "diatom.h"
@@ -30,6 +31,8 @@ static int g_tray_frames;          /* frames until the tray closes; 0: it is clo
 
 static diatom_policy    *g_policy;
 static diatom_port_caps *g_caps;
+static diatom_core      *g_bound;      /* the core the callbacks are for */
+static bool              g_sticks_on;  /* it has a pad with sticks, and so do we */
 static bool              g_geometry_dirty;
 static int               g_new_w, g_new_h;
 static double            g_new_aspect;
@@ -309,8 +312,22 @@ static bool env_cb(unsigned cmd, void *data)
 
 	/* ---- accepted and ignored ------------------------------------------- */
 	case MASK(RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL):
-	case MASK(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO):
 		return true;
+
+	/* ---- the pad with sticks --------------------------------------------- */
+	/* Said as the core is given its environment, which diatom_env_bind does
+	 * at every launch. Port 1 only. */
+	case MASK(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO): {
+		const struct retro_controller_info *info = data;
+		unsigned i;
+
+		if (!info || !g_bound) return true;
+		g_bound->stick_pad = 0;
+		for (i = 0; info->types && i < info->num_types; i++)
+			if (info->types[i].desc && !strcasecmp(info->types[i].desc, "dualshock"))
+				g_bound->stick_pad = info->types[i].id;
+		return true;
+	}
 
 	/* ---- kept for achievements ------------------------------------------- */
 	/* Both were in the ignore list above until 2026-08-29. The map in
@@ -462,7 +479,7 @@ static void capture_descriptors(const struct retro_input_descriptor *d)
 {
 	memset(g_retro_label, 0, sizeof g_retro_label);
 	/* Port 0 only. Multiple controller ports are not in scope (input is
-	 * digital only; nothing here has asked for a second pad yet), and taking
+	 * one pad; nothing here has asked for a second pad yet), and taking
 	 * port 0's labels is right for the single-player case that does exist. */
 	for (; d && d->description; d++)
 		if (d->port == 0 && d->device == RETRO_DEVICE_JOYPAD &&
@@ -667,7 +684,14 @@ static int16_t cb_input_state(unsigned port, unsigned device,
 	uint32_t state;
 	int b;
 
-	(void)index;
+	if (port == 0 && device == RETRO_DEVICE_ANALOG && g_sticks_on) {
+		int16_t axes[4];
+
+		if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y ||
+		    !diatom_port_input_sticks(axes))
+			return 0;
+		return axes[index * 2 + id];
+	}
 	if (port != 0 || device != RETRO_DEVICE_JOYPAD) return 0;
 
 	state = diatom_port_input_state() & ~g_suppress;
@@ -765,6 +789,7 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps)
 {
 	g_policy = p;
 	g_caps   = caps;
+	g_bound  = c;
 	/* The last core's, and never this one's: a core that wants it hands it
 	 * over again as it loads the game (mGBA does, in retro_load_game). */
 	g_frame_status = NULL;
@@ -779,6 +804,17 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps)
 	c->set_audio_sample_batch(cb_audio_batch);
 	c->set_input_poll(cb_input_poll);
 	c->set_input_state(cb_input_state);
+}
+
+/* ---- the pad ---------------------------------------------------------------- */
+
+void diatom_env_pad_set(diatom_core *c)
+{
+	int16_t axes[4];
+
+	g_sticks_on = c->stick_pad && diatom_port_input_sticks(axes);
+	diatom_port_input_sticks_use(g_sticks_on);
+	c->set_controller_port_device(0, g_sticks_on ? c->stick_pad : RETRO_DEVICE_JOYPAD);
 }
 
 /* ---- discs ---------------------------------------------------------------- */

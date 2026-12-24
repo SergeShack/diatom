@@ -1292,9 +1292,11 @@ static int run_session_inner(const diatom_session *sn)
 	 * So this is "give me the core's ordinary pad", not a choice between pad
 	 * types, and it is the right call for every core here. A core that wants a
 	 * specific device type needs the controller_type field in diatom_policy,
-	 * which is still unused, and a launcher that knows to ask. Digital-only
-	 * input removes axes, not device types. */
-	g_core->set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+	 * which is still unused, and a launcher that knows to ask.
+	 *
+	 * Except a DualShock, which a PlayStation game reads its sticks from:
+	 * that one is asked for, on a device with sticks (diatom_env_pad_set). */
+	diatom_env_pad_set(g_core);
 
 	/* SRAM first: it is the game's own data and is not optional. A state, if
 	 * the launcher asked for one, is layered on top - and a state that fails
