@@ -27,6 +27,9 @@ size_t diatom_cheevos_resolve(diatom_core *c) { (void)c; return 0; }
 void   diatom_env_pixfmt_begin(void) {}
 void   diatom_env_pixfmt_settle(diatom_core *c) { (void)c; }
 const char *diatom_env_save_dir(void) { return g_save_dir; }
+void   diatom_disc_begin(void) {}
+void   diatom_disc_take(diatom_core *c) { (void)c; }
+void   diatom_disc_close(diatom_core *c) { (void)c; }
 
 /* The zip reader: every game is a zip, holding whatever the test says */
 static const char *g_inner;

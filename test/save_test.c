@@ -32,6 +32,15 @@ static int test_fsync(int fd)
 void diatom_port_log(diatom_log_level lvl, const char *msg) { (void)lvl; (void)msg; }
 void diatom_cheevos_runtime_reset(void) {}
 
+/* A game without a disc drive */
+int  diatom_disc_count(const diatom_core *c) { (void)c; return 0; }
+int  diatom_disc_index(const diatom_core *c) { (void)c; return 0; }
+bool diatom_disc_set(diatom_core *c, int index, bool at_once)
+{
+	(void)c; (void)index; (void)at_once;
+	return false;
+}
+
 static int g_failed;
 
 static void expect(bool ok, const char *what)
