@@ -967,6 +967,23 @@ static void low_battery_set(const diatom_msg *m)
 	low_battery_emit();
 }
 
+/* ---- the second player -----------------------------------------------------
+ *
+ * Whether a gamepad is player 2 or plays beside the device's own buttons as
+ * player 1. The launcher decides, knowing which consoles had a second pad at
+ * all. Held across sessions like quiet, and at any moment, a game in progress
+ * included: the pad reaches the core on its next frame. */
+static void player2_emit(void)
+{
+	diatom_proto_send("PLAYER2\ton=%d", diatom_env_player2_get() ? 1 : 0);
+}
+
+static void player2_set(const diatom_msg *m)
+{
+	diatom_env_player2(m->on != 0);
+	player2_emit();
+}
+
 /* ---- channels ------------------------------------------------------------
  *
  * Which ears hear what, for a player who hears with one. The launcher decides
@@ -1104,6 +1121,8 @@ static bool state_plane_msg(const diatom_msg *m)
 	case DIATOM_MSG_SETQUIET: quiet_set(m);      return true;
 	case DIATOM_MSG_LOWBATTERY:    low_battery_emit(); return true;
 	case DIATOM_MSG_SETLOWBATTERY: low_battery_set(m); return true;
+	case DIATOM_MSG_PLAYER2:    player2_emit();  return true;
+	case DIATOM_MSG_SETPLAYER2: player2_set(m);  return true;
 	case DIATOM_MSG_CHANNELS:    channels_emit();  return true;
 	case DIATOM_MSG_SETCHANNELS: channels_set(m);  return true;
 	case DIATOM_MSG_PREMAP:
@@ -1170,6 +1189,7 @@ static int run_session_inner(const diatom_session *sn)
 	double   frame_us, next_us;
 	uint64_t t_start, paused_us = 0;   /* menu time, excluded from the rate */
 	uint32_t buttons = 0, prev_buttons = 0, held_at_entry = 0;
+	uint32_t held2 = 0;         /* held_at_entry, player 2's */
 	uint32_t chord_hold = 0;    /* R1, while it belongs to MENU+R1 */
 	bool     menu_armed = false, menu_chorded = false;
 	long     fast_frames = 0, fast_turns = 0, fast_unshown = 0;
@@ -1421,9 +1441,11 @@ static int run_session_inner(const diatom_session *sn)
 	 * resets it, so quitting with SELECT held used to carry that suppression
 	 * into the next game's warmup frames. */
 	diatom_port_input_poll();
-	prev_buttons  = diatom_port_input_state();
+	prev_buttons  = diatom_port_input_state(0);
 	held_at_entry = prev_buttons;
-	diatom_env_suppress(held_at_entry);
+	held2         = diatom_port_input_state(1);
+	diatom_env_suppress(0, held_at_entry);
+	diatom_env_suppress(1, held2);
 
 	/* From here the core's DEBUG/INFO goes nowhere. Load-time chatter was worth
 	 * keeping - it is where a core states its version - but per-frame chatter is
@@ -1668,8 +1690,10 @@ static int run_session_inner(const diatom_session *sn)
 		levels_tick();
 		audio_tick();
 
-		buttons = diatom_port_input_state();
-		idle_note_input(buttons != 0);
+		diatom_env_player2_tick(g_core);
+
+		buttons = diatom_port_input_state(0);
+		idle_note_input((buttons | diatom_port_input_state(1)) != 0);
 
 		/* Latched at whichever entry point began these frames - game start or
 		 * menu resume - and narrowed here: a button the player has genuinely
@@ -1677,6 +1701,7 @@ static int run_session_inner(const diatom_session *sn)
 		 * against the raw pad state, so a button that is suppressed but still
 		 * physically down stays latched. */
 		held_at_entry &= buttons;
+		held2 &= diatom_port_input_state(1);
 
 		/* R1 belongs to MENU+R1 from the moment MENU is down - not from when
 		 * R1 is, so the frame R1 goes down cannot leak into the game - and
@@ -1686,7 +1711,8 @@ static int run_session_inner(const diatom_session *sn)
 
 		/* The single writer. Every reason to hide a button from the core is
 		 * composed here, so no reason can clear another. */
-		diatom_env_suppress(held_at_entry | chord_hold);
+		diatom_env_suppress(0, held_at_entry | chord_hold);
+		diatom_env_suppress(1, held2);
 
 		/* MENU+R1 steps the speed. MENU is a modifier, so it is armed by its
 		 * press and acts on its RELEASE. */
@@ -1771,7 +1797,7 @@ static int run_session_inner(const diatom_session *sn)
 					 * MENU held across the resume would otherwise arm, and open
 					 * the menu again when let go. */
 					diatom_port_input_poll();
-					prev_buttons = diatom_port_input_state();
+					prev_buttons = diatom_port_input_state(0);
 					menu_armed = false;
 
 					/* Resuming fast is the one moment the speed could surprise,
@@ -1800,7 +1826,9 @@ static int run_session_inner(const diatom_session *sn)
 					 * applying it would leak the button on exactly the frame this
 					 * exists to protect. */
 					held_at_entry = prev_buttons;
-					diatom_env_suppress(held_at_entry);
+					held2 = diatom_port_input_state(1);
+					diatom_env_suppress(0, held_at_entry);
+					diatom_env_suppress(1, held2);
 					continue;
 				}
 			}

@@ -404,11 +404,17 @@ void diatom_port_input_poll(void)
 	g_buttons = s;
 }
 
-uint32_t diatom_port_input_state(void) { return g_buttons; }
+uint32_t diatom_port_input_state(int player) { return player ? 0 : g_buttons; }
+void diatom_port_input_player2(bool on) { (void)on; }
 
 /* Digital only here */
-bool diatom_port_input_sticks(int16_t axes[4]) { memset(axes, 0, 4 * sizeof *axes); return false; }
-void diatom_port_input_sticks_use(bool on) { (void)on; }
+bool diatom_port_input_sticks(int player, int16_t axes[4])
+{
+	(void)player;
+	memset(axes, 0, 4 * sizeof *axes);
+	return false;
+}
+void diatom_port_input_sticks_use(int player, bool on) { (void)player; (void)on; }
 
 /* Nothing queues here: the poll reads the keyboard as it is now. */
 void     diatom_port_input_reset(void) { }
