@@ -10,6 +10,8 @@
  *   - the buttons: MENU is the Function key, on an input device of its own
  *     (adc-keys), and the left stick works as the d-pad.
  *   - the backlight's scale.
+ *   - an HDMI output (hdmi_out.h): with a screen plugged in, the game is there
+ *     and the panel is dark.
  *
  * Presentation is OpenGL ES 3 on a GBM surface, page-flipped through KMS by a
  * thread of its own. present() copies the core's frame into a latest-wins
@@ -49,6 +51,7 @@
 #include <unistd.h>
 
 #include "diatom_port.h"
+#include "hdmi_out.h"
 #include "ladder.h"
 #include "port_clock.h"
 #include "port_cpufreq.h"
@@ -68,8 +71,8 @@
  * Brick clean with the same game. Two volume steps lower still crackled, so
  * the clipping comes before the volume; 2 dB less going in did not crackle
  * (2026-10-30). Muse plays everything 2 dB down too (for its own overs, in
- * October), so a game and a song sound alike. Not a USB-C DAC, which has its
- * own path and has not been heard to clip. */
+ * October), so a game and a song sound alike. Not HDMI, which has its
+ * own path. */
 #define RK817_HEADROOM 0.7943f
 
 /* ---------- the display ---------------------------------------------------- */
@@ -83,10 +86,14 @@ static int                 g_crtc_pipe;     /* index in the resources, for vblan
 static drmModeModeInfo     g_mode;
 static bool                g_crtc_lit;      /* something already scans out on the CRTC */
 static bool                g_have_master;
+static struct hdmi_out     g_hdmi;          /* the thread's; up while it has the picture */
+static bool                g_hdmi_failed;   /* this screen would not open: not again */
+static bool                g_hdmi_ask;      /* the display was just taken: look now */
 
 static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
 static EGLContext g_egl_context = EGL_NO_CONTEXT;
 static EGLSurface g_egl_surface = EGL_NO_SURFACE;
+static EGLConfig  g_egl_config;
 
 /* The panel in its own terms, and the surface as the host sees it, always
  * landscape. g_turned says the two differ, as on the RG ARC-D. */
@@ -205,18 +212,18 @@ struct dm_ctl_elem_value {
 #define HP_ATT_TOP      11
 #define HP_ATT_BOTTOM   188
 
-/* A USB-C DAC's volume: "USB Playback Volume" on the codec's card, a software
- * volume that plastron's ALSA config puts in front of the DAC (its pcm.usb),
- * the DAC's own control set to full by the system. TortOS makes the control
- * at startup (its src/device/rk3566.c says why it can't be left to alsa-lib)
- * and writes it with every level; so does this, both controls each time, so a
- * DAC plugged in mid-game needs nothing re-applied. 0-255, 0.375 dB a step,
- * the codec's step; 0 is silence. The window is TortOS's, a starting guess
- * from the EarPods' headphone window. Change one, change the other. */
-#define USB_CTL         "USB Playback Volume"
-#define USB_RAW_MAX     255
-#define USB_ATT_TOP     11
-#define USB_ATT_BOTTOM  188
+/* The HDMI sound's volume: "HDMI Playback Volume" on the codec's card, a
+ * software volume that plastron's ALSA config puts in front of it (its
+ * pcm.hdmi), as HDMI has none of its own. TortOS makes the control at startup
+ * (its src/device/rk3566.c says why it can't be left to alsa-lib) and writes
+ * it with every level; so does this, both controls each time, so a screen
+ * plugged in mid-game needs nothing re-applied. 0-255, 0.375 dB a step, the
+ * codec's step; 0 is silence. The window is the speaker's: the top is all of
+ * it, for the screen's own volume to turn down. Change one, change the other. */
+#define HDMI_CTL        "HDMI Playback Volume"
+#define HDMI_RAW_MAX    255
+#define HDMI_ATT_TOP    0
+#define HDMI_ATT_BOTTOM 87
 
 static bool g_muted;                /* the launcher's */
 static int  g_mixer_fd = -1;
@@ -229,6 +236,7 @@ static int  g_level = -1;           /* the position last read or written; -1 non
  * on the PWM, the Pixel 2's floor, not yet checked by eye here. TortOS's
  * src/device/rk3566.c holds the same rungs; change one, change the other. */
 #define BACKLIGHT "/sys/class/backlight/backlight/brightness"
+#define BACKLIGHT_POWER "/sys/class/backlight/backlight/bl_power"
 static const int bright_ladder[] = {
 	516, 621, 725, 830, 934, 1039, 1143, 1248, 1352, 1457, 1561, 1666
 };
@@ -426,12 +434,12 @@ static void gain_apply(void)
 {
 	bool cut = g_level <= 0 || g_muted;
 	long v   = cut ? 0 : level_to_raw(g_level);
-	long usb = cut ? 0 : USB_RAW_MAX - ladder_window_raw(g_level, GAIN_LEVELS,
-	                                                     USB_ATT_TOP, USB_ATT_BOTTOM);
+	long hdmi = cut ? 0 : HDMI_RAW_MAX - ladder_window_raw(g_level, GAIN_LEVELS,
+	                                                       HDMI_ATT_TOP, HDMI_ATT_BOTTOM);
 
 	g_jack_was = jack_present();
 	gain_io(&v, 1);
-	ctl_io(USB_CTL, &usb, 1);
+	ctl_io(HDMI_CTL, &hdmi, 1);
 }
 
 /* Re-apply when the plug goes in or out, as on the Brick: whoever pumps input
@@ -475,6 +483,18 @@ static void backlight_write(int raw)
 	if (fd < 0) return;
 	if (write(fd, buf, (size_t)n) != n)
 		diatom_port_log(DIATOM_LOG_WARN, "rk3566: backlight write failed");
+	close(fd);
+}
+
+/* The panel's light, off while the picture is on HDMI, by the backlight's own
+ * switch: the level stays as it was. TortOS does the same with the same file. */
+static void panel_light(bool on)
+{
+	int fd = open(BACKLIGHT_POWER, O_WRONLY | O_CLOEXEC);
+
+	if (fd < 0) return;
+	if (write(fd, on ? "0\n" : "4\n", 2) != 2)
+		diatom_port_log(DIATOM_LOG_WARN, "rk3566: backlight switch failed");
 	close(fd);
 }
 
@@ -741,13 +761,17 @@ static void matrix_load(void)
 	port_logf(DIATOM_LOG_INFO, "rk3566: color matrix from %s", MATRIX_PATH);
 }
 
-/* Draw one frame and whatever is over it, onto the current target. */
+/* Draw one frame and whatever is over it, onto the current target. `zoom` is
+ * how much larger than the surface the target's viewport is. */
 static void draw_scene(const mailbox_frame *f, bool overlay_live, bool osd_live,
                        int osd_kind, int osd_level, int osd_max, bool lowbat,
-                       bool turned)
+                       bool turned, float zoom)
 {
-	GLuint prog = f->filter == DIATOM_FILTER_SHARP ? g_prog_sharp : g_prog_plain;
-	GLint  filter = f->filter == DIATOM_FILTER_SHARP ? GL_LINEAR : GL_NEAREST;
+	/* On HDMI the surface is scaled again, by 2.25 at 1080 lines: nearest
+	 * would make some pixels wider than others, so it is always sharp. */
+	bool   sharp = f->filter == DIATOM_FILTER_SHARP || zoom != 1.0f;
+	GLuint prog = sharp ? g_prog_sharp : g_prog_plain;
+	GLint  filter = sharp ? GL_LINEAR : GL_NEAREST;
 
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
@@ -762,7 +786,8 @@ static void draw_scene(const mailbox_frame *f, bool overlay_live, bool osd_live,
 	glUniform1i(glGetUniformLocation(prog, "u_panel"), g_matrix_on);
 	if (prog == g_prog_sharp)
 		glUniform2f(glGetUniformLocation(prog, "u_scale"),
-		            (float)f->dst.w / (float)f->w, (float)f->dst.h / (float)f->h);
+		            (float)f->dst.w / (float)f->w * zoom,
+		            (float)f->dst.h / (float)f->h * zoom);
 	/* dst may reach past the surface (fill, overscale): GL clips it. */
 	draw_quad((float)f->dst.x, (float)f->dst.y, (float)f->dst.w, (float)f->dst.h,
 	          (float)f->w, (float)f->h, turned);
@@ -777,6 +802,8 @@ static void draw_scene(const mailbox_frame *f, bool overlay_live, bool osd_live,
 		float y0 = (float)(g_surface_h - g_ov_h - g_surface_h / 24);
 
 		glBindTexture(GL_TEXTURE_2D, g_overlay_tex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+		                zoom != 1.0f ? GL_LINEAR : GL_NEAREST);
 		glUseProgram(g_prog_plain);
 		glUniform1i(glGetUniformLocation(g_prog_plain, "u_tex"), 0);
 		glUniform2f(glGetUniformLocation(g_prog_plain, "u_size"),
@@ -838,6 +865,8 @@ static bool take_display(void)
 		return false;
 	}
 	g_have_master = true;
+	g_hdmi.lit = false;     /* the launcher's frame is there, if any */
+	g_hdmi_ask = true;
 	crtc = drmModeGetCrtc(g_drm_fd, g_crtc_id);
 	g_crtc_lit = crtc && crtc->mode_valid && crtc->buffer_id;
 	drmModeFreeCrtc(crtc);
@@ -947,6 +976,70 @@ static void show_frame(void)
 	g_shown_bo = bo;
 }
 
+/* ==================== HDMI ================================================== */
+
+/* Where the picture goes, looked at before each frame: to HDMI while a screen
+ * is plugged in, with the panel dark, and back to the panel when it goes. The
+ * launcher does the same between games. */
+static void hdmi_follow(void)
+{
+	bool ask = g_hdmi_ask, plugged;
+	const char *why;
+
+	if (!g_have_master) return;
+	g_hdmi_ask = false;
+	plugged = hdmi_plugged(ask);
+	if (g_hdmi.up && (!plugged || (ask && !hdmi_out_same(&g_hdmi)))) {
+		eglMakeCurrent(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context);
+		/* Whoever lit it: with no picture coming, it goes off */
+		g_hdmi.lit = true;
+		hdmi_out_close(&g_hdmi);
+		if (!plugged) diatom_port_log(DIATOM_LOG_INFO, "rk3566: HDMI unplugged; the panel again");
+		ask = true;
+	}
+	if (!plugged) {
+		g_hdmi_failed = false;
+	} else if (!g_hdmi.up && !g_hdmi_failed) {
+		if (hdmi_out_open(&g_hdmi, g_drm_fd, g_gbm, g_egl_display, g_egl_config,
+		                  g_surface_w, g_surface_h, &why)) {
+			port_logf(DIATOM_LOG_INFO, "rk3566: HDMI %dx%d at %u Hz, picture %dx%d",
+			          g_hdmi.mode.hdisplay, g_hdmi.mode.vdisplay,
+			          g_hdmi.mode.vrefresh, g_hdmi.w, g_hdmi.h);
+		} else {
+			port_logf(DIATOM_LOG_WARN, "rk3566: HDMI plugged in, not used: %s", why);
+			g_hdmi_failed = true;
+		}
+		ask = true;
+	}
+	if (ask) panel_light(!g_hdmi.up);
+}
+
+/* The target of the next frame, made current */
+static void target_begin(void)
+{
+	EGLSurface to;
+
+	take_display();
+	hdmi_follow();
+	to = g_hdmi.up ? g_hdmi.egl : g_egl_surface;
+	if (eglGetCurrentSurface(EGL_DRAW) != to)
+		eglMakeCurrent(g_egl_display, to, to, g_egl_context);
+	if (g_hdmi.up) glViewport(g_hdmi.x, g_hdmi.y, g_hdmi.w, g_hdmi.h);
+	else           glViewport(0, 0, g_panel_w, g_panel_h);
+}
+
+/* And that frame, drawn and swapped, on it */
+static void target_show(void)
+{
+	static bool said;
+
+	if (!g_hdmi.up) { show_frame(); return; }
+	if (g_have_master && !hdmi_out_show(&g_hdmi) && !said) {
+		said = true;
+		port_logf(DIATOM_LOG_WARN, "rk3566: HDMI: %s", strerror(errno));
+	}
+}
+
 /* ==================== the presenting thread ================================= */
 
 static bool gl_start(void)
@@ -993,6 +1086,7 @@ static bool gl_start(void)
 		diatom_port_log(DIATOM_LOG_ERROR, "rk3566: no GBM surface");
 		return false;
 	}
+	g_egl_config = config;
 	g_egl_context = eglCreateContext(g_egl_display, config, EGL_NO_CONTEXT, context_attribs);
 	g_egl_surface = eglCreateWindowSurface(g_egl_display, config,
 	                                       (EGLNativeWindowType)g_gbm_surface, NULL);
@@ -1029,6 +1123,7 @@ static void gl_stop(void)
 {
 	if (g_egl_display == EGL_NO_DISPLAY) return;
 	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	if (g_hdmi.up) hdmi_out_close(&g_hdmi);
 	if (g_egl_surface != EGL_NO_SURFACE) eglDestroySurface(g_egl_display, g_egl_surface);
 	if (g_egl_context != EGL_NO_CONTEXT) eglDestroyContext(g_egl_display, g_egl_context);
 	eglTerminate(g_egl_display);
@@ -1061,7 +1156,7 @@ static bool capture_front(int front, const char *path)
 	glViewport(0, 0, g_surface_w, g_surface_h);
 
 	upload_frame(&g_frames[front]);
-	draw_scene(&g_frames[front], false, false, 0, 0, 0, false, false);
+	draw_scene(&g_frames[front], false, false, 0, 0, 0, false, false, 1.0f);
 	glReadPixels(0, 0, g_surface_w, g_surface_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1123,10 +1218,11 @@ static void *present_thread(void *arg)
 			g_want_blank = false;
 			g_blanking = true;
 			pthread_mutex_unlock(&g_mx);
+			target_begin();
 			glClearColor(0, 0, 0, 1);
 			glClear(GL_COLOR_BUFFER_BIT);
-			eglSwapBuffers(g_egl_display, g_egl_surface);
-			show_frame();
+			eglSwapBuffers(g_egl_display, eglGetCurrentSurface(EGL_DRAW));
+			target_show();
 			pthread_mutex_lock(&g_mx);
 			g_blanking = false;
 			pthread_cond_broadcast(&g_idle);
@@ -1158,10 +1254,12 @@ static void *present_thread(void *arg)
 		pthread_mutex_unlock(&g_mx);
 
 		if (g_present_debug) t0 = diatom_port_now_us();
+		target_begin();
 		upload_frame(&g_frames[frame]);
 		draw_scene(&g_frames[frame], ov_live, osd_live, osd_kind, osd_level,
-		           osd_max, lowbat, g_turned);
-		eglSwapBuffers(g_egl_display, g_egl_surface);
+		           osd_max, lowbat, g_turned && !g_hdmi.up,
+		           g_hdmi.up ? (float)g_hdmi.h / (float)g_surface_h : 1.0f);
+		eglSwapBuffers(g_egl_display, eglGetCurrentSurface(EGL_DRAW));
 		if (g_present_debug) {
 			static int n;
 			uint64_t t1 = diatom_port_now_us();
@@ -1171,7 +1269,7 @@ static void *present_thread(void *arg)
 				          (unsigned long long)(t1 - t0));
 			}
 		}
-		show_frame();
+		target_show();
 
 		pthread_mutex_lock(&g_mx);
 		g_front    = frame;
@@ -1955,8 +2053,9 @@ void diatom_port_fast_clock(bool on)
 
 /* ---------- lifecycle ------------------------------------------------------- */
 
-/* The connected connector, the CRTC driving it and its mode. The panel is the
- * only output; its preferred mode is its only mode. */
+/* The panel's connector, the CRTC driving it and its mode; its preferred mode is
+ * its only mode. HDMI, which comes first when a screen is plugged in, is not
+ * it. */
 static bool kms_find(void)
 {
 	drmModeRes *res = drmModeGetResources(g_drm_fd);
@@ -1967,7 +2066,8 @@ static bool kms_find(void)
 	if (!res) return false;
 	for (i = 0; i < res->count_connectors && !conn; i++) {
 		drmModeConnector *c = drmModeGetConnector(g_drm_fd, res->connectors[i]);
-		if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) conn = c;
+		if (c && c->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
+		    c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) conn = c;
 		else drmModeFreeConnector(c);
 	}
 	if (!conn) { drmModeFreeResources(res); return false; }
