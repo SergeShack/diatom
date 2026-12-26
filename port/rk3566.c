@@ -52,6 +52,7 @@
 #include "ladder.h"
 #include "port_clock.h"
 #include "port_cpufreq.h"
+#include "stick.h"
 
 #define AUDIO_RATE 48000
 /* Capacity in FRAMES, the Brick's figure: 4096 at 48 kHz is about 85 ms, with
@@ -268,41 +269,70 @@ static struct { int code; int btn; } keymap[] = {
 	{ BTN_BACK,       DIATOM_BTN_MENU },
 };
 
-/* The left stick as a d-pad: pushed past half of its way from the middle of
- * its range, and let go of again below 40%, so a thumb resting at the edge
- * doesn't flicker. The middle of the range rather than where it rests: at rest
- * the RG353VS's read 495 and 539 of 22 to 1023 (2026-12-15). The RG
- * ARC-D has no stick, and its touchscreen, which has an ABS_X too, is not one. */
-static struct { int mid, half; } g_axis[2];   /* ABS_X, ABS_Y */
+/* The device's own sticks, left then right. What their readings mean is
+ * stick.h's, which TortOS has a copy of; how they were calibrated is TortOS's
+ * to know, and it leaves that in STICK_FILE. The RG ARC-D has no stick, and
+ * its touchscreen, which has an ABS_X too, is not one. */
+static stick_cal g_cal[2];
+static int       g_stick_raw[2];   /* the left one's ABS_X, ABS_Y */
+static int       g_stick_way[2];   /* the d-pad it is: -1, 0, 1 */
 
-static void stick_axis(int axis, int value)
+static void stick_dpad(void)
 {
 	static const int neg[2] = { DIATOM_BTN_LEFT, DIATOM_BTN_UP };
 	static const int pos[2] = { DIATOM_BTN_RIGHT, DIATOM_BTN_DOWN };
-	uint32_t n = DIATOM_BIT(neg[axis]), p = DIATOM_BIT(pos[axis]);
-	int off = (value - g_axis[axis].mid) * 100;
-	int on = g_axis[axis].half * 50, out = g_axis[axis].half * 40;
+	float v[2];
+	int i;
 
-	if (g_axis[axis].half <= 0) return;
-	if (off <= -on)      g_stick |= n;
-	else if (off > -out) g_stick &= ~n;
-	if (off >= on)       g_stick |= p;
-	else if (off < out)  g_stick &= ~p;
+	stick_apply(&g_cal[0], g_stick_raw[0], g_stick_raw[1], v);
+	g_stick = 0;
+	for (i = 0; i < 2; i++) {
+		g_stick_way[i] = stick_way(v[i], g_stick_way[i]);
+		if (g_stick_way[i])
+			g_stick |= DIATOM_BIT(g_stick_way[i] < 0 ? neg[i] : pos[i]);
+	}
 }
 
-/* The axes' ranges, and where the stick is now */
+/* Where the left stick is now */
 static void stick_resync(void)
 {
 	struct input_absinfo info;
-	int axis;
+	int i;
 
-	g_stick = 0;
-	for (axis = 0; axis < 2 && g_stick_fd >= 0; axis++) {
-		if (ioctl(g_stick_fd, EVIOCGABS(axis == 0 ? ABS_X : ABS_Y), &info) < 0) continue;
-		g_axis[axis].mid  = (info.minimum + info.maximum) / 2;
-		g_axis[axis].half = abs(info.maximum - info.minimum) / 2;
-		stick_axis(axis, info.value);
+	if (g_stick_fd < 0) return;
+	for (i = 0; i < 2; i++)
+		if (ioctl(g_stick_fd, EVIOCGABS(i == 0 ? ABS_X : ABS_Y), &info) == 0)
+			g_stick_raw[i] = info.value;
+	g_stick_way[0] = g_stick_way[1] = 0;
+	stick_dpad();
+}
+
+/* A device's stick as it comes, by the ranges the kernel gives */
+static bool stick_as_it_comes(int fd, int cx, int cy, stick_cal *c)
+{
+	const int codes[2] = { cx, cy };
+	struct input_absinfo info;
+	int i;
+
+	c->center = STICK_CENTER_DEF;
+	c->edge = STICK_EDGE_DEF;
+	for (i = 0; i < 2; i++) {
+		if (ioctl(fd, EVIOCGABS(codes[i]), &info) < 0 ||
+		    info.maximum == info.minimum) return false;
+		c->a[i] = stick_axis_range(info.minimum, info.maximum);
 	}
+	return true;
+}
+
+/* The settings as TortOS has them now */
+static void sticks_settings(void)
+{
+	if (g_stick_fd < 0) return;
+	memset(g_cal, 0, sizeof g_cal);
+	stick_as_it_comes(g_stick_fd, ABS_X, ABS_Y, &g_cal[0]);
+	stick_as_it_comes(g_stick_fd, ABS_RX, ABS_RY, &g_cal[1]);
+	stick_file_read(STICK_FILE, g_cal);
+	stick_resync();
 }
 
 /* ---------- audio ----------------------------------------------------------- */
@@ -1452,6 +1482,7 @@ static void input_open(void)
 		diatom_port_log(DIATOM_LOG_WARN, "rk3566: no Function key found; no MENU");
 	if (g_keys_fd < 0)
 		diatom_port_log(DIATOM_LOG_WARN, "rk3566: no volume keys found");
+	sticks_settings();
 	pad_resync();
 }
 
@@ -1503,8 +1534,10 @@ static void poll_stick(void)
 		for (i = 0; i < (size_t)n / sizeof ev[0]; i++) {
 			if (ev[i].type == EV_SYN && ev[i].code == SYN_DROPPED) stick_resync();
 			if (ev[i].type != EV_ABS) continue;
-			if      (ev[i].code == ABS_X) stick_axis(0, ev[i].value);
-			else if (ev[i].code == ABS_Y) stick_axis(1, ev[i].value);
+			if      (ev[i].code == ABS_X) g_stick_raw[0] = ev[i].value;
+			else if (ev[i].code == ABS_Y) g_stick_raw[1] = ev[i].value;
+			else continue;
+			stick_dpad();
 		}
 }
 
@@ -1741,47 +1774,37 @@ uint32_t diatom_port_input_state(void)
 
 /* ---------- the sticks, for a core that reads them -------------------------- */
 
-/* One axis of a device, -1 to 1 from the middle of its range, as it is now */
-static bool axis_read(int fd, int code, float *out)
+/* A stick as it is now, by `cal`, or as it comes with none */
+static bool stick_read(int fd, int cx, int cy, const stick_cal *cal, int16_t out[2])
 {
-	struct input_absinfo info;
-	float half;
+	struct input_absinfo x, y;
+	stick_cal c;
+	float v[2];
 
-	if (ioctl(fd, EVIOCGABS(code), &info) < 0 || info.maximum == info.minimum) return false;
-	half = abs(info.maximum - info.minimum) / 2.0f;
-	*out = (info.value - (info.minimum + info.maximum) / 2.0f) / half;
-	return true;
-}
-
-/* A stick: nothing in the first 15% of its way, where a worn one rests, and
- * all of it by 90%, which one that stops short of its range still reaches */
-static bool stick_read(int fd, int cx, int cy, int16_t out[2])
-{
-	float x, y, len, k;
-
-	if (!axis_read(fd, cx, &x) || !axis_read(fd, cy, &y)) return false;
-	len = sqrtf(x * x + y * y);
-	k = len <= 0.15f ? 0.0f : (len - 0.15f) / 0.75f / len;
-	x *= k;
-	y *= k;
-	out[0] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, x)) * 32767.0f);
-	out[1] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, y)) * 32767.0f);
+	if (cal) c = *cal;
+	else if (!stick_as_it_comes(fd, cx, cy, &c)) return false;
+	if (ioctl(fd, EVIOCGABS(cx), &x) < 0 || ioctl(fd, EVIOCGABS(cy), &y) < 0) return false;
+	stick_apply(&c, x.value, y.value, v);
+	out[0] = (int16_t)(v[0] * 32767.0f);
+	out[1] = (int16_t)(v[1] * 32767.0f);
 	return true;
 }
 
 /* A device's two. The right one is RX and RY, or Z and RZ on a pad with no RX,
  * where some have it: with RX, Z is a trigger. */
-static bool sticks_read(int fd, int16_t axes[4])
+static bool sticks_read(int fd, const stick_cal *cal, int16_t axes[4])
 {
 	unsigned long abs_[NLONGS(ABS_MAX)];
 	bool rx;
 
 	memset(abs_, 0, sizeof abs_);
 	if (fd < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_), abs_) < 0) return false;
-	if (!BIT_IS_SET(abs_, ABS_X) || !stick_read(fd, ABS_X, ABS_Y, axes)) return false;
+	if (!BIT_IS_SET(abs_, ABS_X) ||
+	    !stick_read(fd, ABS_X, ABS_Y, cal, axes)) return false;
 	rx = BIT_IS_SET(abs_, ABS_RX);
 	if (rx || BIT_IS_SET(abs_, ABS_RZ))
-		stick_read(fd, rx ? ABS_RX : ABS_Z, rx ? ABS_RY : ABS_RZ, axes + 2);
+		stick_read(fd, rx ? ABS_RX : ABS_Z, rx ? ABS_RY : ABS_RZ,
+		           cal ? cal + 1 : NULL, axes + 2);
 	return true;
 }
 
@@ -1796,7 +1819,8 @@ bool diatom_port_input_sticks(int16_t axes[4])
 	for (i = -1; i < EXT_MAX; i++) {
 		int16_t a[4] = { 0 };
 
-		if (!sticks_read(i < 0 ? g_stick_fd : g_ext[i].fd, a)) continue;
+		if (!(i < 0 ? sticks_read(g_stick_fd, g_cal, a)
+		            : sticks_read(g_ext[i].fd, NULL, a))) continue;
 		any = true;
 		for (s = 0; s < 4; s += 2)
 			if (abs(a[s]) + abs(a[s + 1]) > abs(axes[s]) + abs(axes[s + 1])) {
@@ -1807,7 +1831,12 @@ bool diatom_port_input_sticks(int16_t axes[4])
 	return any;
 }
 
-void diatom_port_input_sticks_use(bool on) { g_sticks_used = on; }
+/* Asked as each game starts, so what was changed in the menus since is read */
+void diatom_port_input_sticks_use(bool on)
+{
+	g_sticks_used = on;
+	sticks_settings();
+}
 
 void diatom_port_input_reset(void)
 {
@@ -1818,6 +1847,7 @@ void diatom_port_input_reset(void)
 	while (g_stick_fd >= 0 && read(g_stick_fd, ev, sizeof ev) > 0) { }
 	while (g_keys_fd >= 0 && read(g_keys_fd, ev, sizeof ev) > 0) { }
 	memset(g_level_key, 0, sizeof g_level_key);
+	sticks_settings();
 	pad_resync();
 	for (int i = 0; i < EXT_MAX; i++)
 		if (g_ext[i].fd >= 0) {
