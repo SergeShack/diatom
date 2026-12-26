@@ -66,7 +66,7 @@ def check_that(name, cond, got):
     if not cond: fails.append(name)
 
 print("READY:", (r := drain(2.0)))
-check("proto version", [x for x in r if x.startswith("READY")][0].split("\t")[1], "proto=10")
+check("proto version", [x for x in r if x.startswith("READY")][0].split("\t")[1], "proto=11")
 
 # Before any RUN: identity must already be identity, not "everything unbound".
 send("MAP"); check("map is identity while idle", drain(), ["MAP\tmap=identity"])
@@ -338,6 +338,15 @@ check_that("critical blinks", any(l == "LOWBATTERY\ton=1\tblink=1" for l in got)
 send("SETLOWBATTERY\ton=0\tblink=1"); got = drain(1.0)
 check_that("and off is off, blink or not",
            any(l == "LOWBATTERY\ton=0\tblink=0" for l in got), got)
+
+# The second player: the launcher's to say, held, and answered.
+send("PLAYER2"); got = drain(1.0)
+check_that("PLAYER2 answers before anyone has set it", any(l == "PLAYER2\ton=0" for l in got), got)
+send("SETPLAYER2\ton=1"); got = drain(1.0)
+check_that("SETPLAYER2 is acknowledged with the new state",
+           any(l == "PLAYER2\ton=1" for l in got), got)
+send("SETPLAYER2\ton=0"); got = drain(1.0)
+check_that("and taken back", any(l == "PLAYER2\ton=0" for l in got), got)
 
 # Channels: a second on the left alone, then stereo again. Left and not right,
 # so the quiet check below, which reads the left channel, is not disturbed;

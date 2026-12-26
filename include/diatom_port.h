@@ -244,16 +244,27 @@ bool diatom_port_mute_get(void);
 void diatom_port_audio_get(char *out, size_t cap);
 
 void     diatom_port_input_poll(void);
-uint32_t diatom_port_input_state(void);
+
+/* What a player holds, `player` 0 or 1. The second is a gamepad's, on a port
+ * that has them, once diatom_port_input_player2() has asked for one; always 0
+ * otherwise. MENU is the host's whoever presses it, so it is only ever in the
+ * first's. */
+uint32_t diatom_port_input_state(int player);
+
+/* Whether a gamepad is the second player, rather than the first one's beside
+ * the device's own buttons. One gamepad is: the first connected, and a pad
+ * that comes back takes the place it left, if that is still free. Any other is
+ * the first player's. A port without gamepads has nothing to do. */
+void     diatom_port_input_player2(bool on);
 
 /* The sticks, for a core with a pad that has them: left x and y, right x and
  * y, -32768 to 32767, right and down positive, all 0 at rest. False when there
  * is none, which is every port but the RK3566's. */
-bool     diatom_port_input_sticks(int16_t axes[4]);
+bool     diatom_port_input_sticks(int player, int16_t axes[4]);
 
-/* Whether the core reads the sticks. While it does, the left one is no longer
- * the d-pad as well in diatom_port_input_state(). */
-void     diatom_port_input_sticks_use(bool on);
+/* Whether the core reads that player's sticks. While it does, the left one is
+ * no longer the d-pad as well in diatom_port_input_state(). */
+void     diatom_port_input_sticks_use(int player, bool on);
 
 /* Called when a pause ends, before the next poll. While paused nothing polls,
  * and the launcher's menu was time somebody spent pressing buttons: a port

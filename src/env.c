@@ -32,15 +32,17 @@ static int g_tray_frames;          /* frames until the tray closes; 0: it is clo
 static diatom_policy    *g_policy;
 static diatom_port_caps *g_caps;
 static diatom_core      *g_bound;      /* the core the callbacks are for */
-static bool              g_sticks_on;  /* it has a pad with sticks, and so do we */
+static bool              g_sticks_on[2];  /* it has a pad with sticks, and so does the player */
+static bool              g_two;        /* a gamepad is player 2 */
+static int               g_pad2 = -1;  /* the pad port 2 was given, -1 while it is the core's own */
 static bool              g_geometry_dirty;
 static int               g_new_w, g_new_h;
 static double            g_new_aspect;
-static uint32_t          g_suppress;
+static uint32_t          g_suppress[2];
 
-void diatom_env_suppress(uint32_t mask)
+void diatom_env_suppress(int player, uint32_t mask)
 {
-	g_suppress = mask;
+	g_suppress[player] = mask;
 }
 
 bool diatom_env_geometry_changed(void)
@@ -451,8 +453,8 @@ static bool g_map_saved;
  * half-cycle and the button would feel like it had missed. */
 #define TURBO_PERIOD_MAX 30       /* frames; a slower pulse is a typo */
 static int  turbo_period[DIATOM_BTN_COUNT];
-static long turbo_anchor[DIATOM_BTN_COUNT];
-static uint32_t turbo_prev;      /* held mask at the previous poll, for edges */
+static long turbo_anchor[2][DIATOM_BTN_COUNT];   /* by player: the map is one, the presses aren't */
+static uint32_t turbo_prev[2];   /* held mask at the previous poll, for edges */
 
 /* Advanced once per frame by cb_input_poll, which libretro guarantees is called
  * once per retro_run before any input_state query. That makes it exactly the
@@ -480,9 +482,8 @@ static void relabel(void)
 static void capture_descriptors(const struct retro_input_descriptor *d)
 {
 	memset(g_retro_label, 0, sizeof g_retro_label);
-	/* Port 0 only. Multiple controller ports are not in scope (input is
-	 * one pad; nothing here has asked for a second pad yet), and taking
-	 * port 0's labels is right for the single-player case that does exist. */
+	/* Port 0 only. The second player has the same buttons through the same
+	 * map, and a launcher shows one set of labels. */
 	for (; d && d->description; d++)
 		if (d->port == 0 && d->device == RETRO_DEVICE_JOYPAD &&
 		    d->id < sizeof g_retro_label / sizeof g_retro_label[0])
@@ -515,15 +516,17 @@ static void ensure_identity(void)
 static void turbo_tick(void)
 {
 	uint32_t held;
-	int b;
+	int b, p;
 
 	g_input_frame++;
-	held = diatom_port_input_state() & ~g_suppress;
-	for (b = 0; b < DIATOM_BTN_COUNT; b++)
-		if (turbo_period[b] &&
-		    (held & DIATOM_BIT(b)) && !(turbo_prev & DIATOM_BIT(b)))
-			turbo_anchor[b] = g_input_frame;
-	turbo_prev = held;
+	for (p = 0; p < 2; p++) {
+		held = diatom_port_input_state(p) & ~g_suppress[p];
+		for (b = 0; b < DIATOM_BTN_COUNT; b++)
+			if (turbo_period[b] &&
+			    (held & DIATOM_BIT(b)) && !(turbo_prev[p] & DIATOM_BIT(b)))
+				turbo_anchor[p][b] = g_input_frame;
+		turbo_prev[p] = held;
+	}
 }
 
 /* RUN resets the map. Diatom is resident, so without this a table sent for one
@@ -535,7 +538,7 @@ void diatom_input_reset_map(void)
 	memcpy(button_map, identity_map, sizeof button_map);
 	memset(turbo_period, 0, sizeof turbo_period);
 	memset(turbo_anchor, 0, sizeof turbo_anchor);
-	turbo_prev = 0;
+	memset(turbo_prev, 0, sizeof turbo_prev);
 	relabel();
 }
 
@@ -620,7 +623,7 @@ bool diatom_input_set_map(const char *spec)
 	 * exists. Clearing turbo_prev as well guarantees the next poll sees a held
 	 * button as a fresh edge and re-anchors it. */
 	memset(turbo_anchor, 0, sizeof turbo_anchor);
-	turbo_prev = 0;
+	memset(turbo_prev, 0, sizeof turbo_prev);
 	relabel();
 	return true;
 }
@@ -686,17 +689,18 @@ static int16_t cb_input_state(unsigned port, unsigned device,
 	uint32_t state;
 	int b;
 
-	if (port == 0 && device == RETRO_DEVICE_ANALOG && g_sticks_on) {
+	if (port > 1 || (port == 1 && !g_two)) return 0;
+	if (device == RETRO_DEVICE_ANALOG && g_sticks_on[port]) {
 		int16_t axes[4];
 
 		if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y ||
-		    !diatom_port_input_sticks(axes))
+		    !diatom_port_input_sticks((int)port, axes))
 			return 0;
 		return axes[index * 2 + id];
 	}
-	if (port != 0 || device != RETRO_DEVICE_JOYPAD) return 0;
+	if (device != RETRO_DEVICE_JOYPAD) return 0;
 
-	state = diatom_port_input_state() & ~g_suppress;
+	state = diatom_port_input_state((int)port) & ~g_suppress[port];
 
 	/* OR, not first-match. Under an identity map no two canonical buttons
 	 * share a target so returning the first was always correct; remapping
@@ -711,7 +715,7 @@ static int16_t cb_input_state(unsigned port, unsigned device,
 	for (b = 0; b < DIATOM_BTN_COUNT; b++) {
 		if (button_map[b] != (int)id || !(state & DIATOM_BIT(b))) continue;
 		if (!turbo_period[b]) return 1;
-		if (((g_input_frame - turbo_anchor[b]) / turbo_period[b]) % 2 == 0)
+		if (((g_input_frame - turbo_anchor[port][b]) / turbo_period[b]) % 2 == 0)
 			return 1;
 	}
 	return 0;
@@ -820,9 +824,47 @@ void diatom_env_pad_set(diatom_core *c)
 {
 	int16_t axes[4];
 
-	g_sticks_on = c->stick_pad && diatom_port_input_sticks(axes);
-	diatom_port_input_sticks_use(g_sticks_on);
-	c->set_controller_port_device(0, g_sticks_on ? c->stick_pad : RETRO_DEVICE_JOYPAD);
+	g_sticks_on[0] = c->stick_pad && diatom_port_input_sticks(0, axes);
+	diatom_port_input_sticks_use(0, g_sticks_on[0]);
+	c->set_controller_port_device(0, g_sticks_on[0] ? c->stick_pad : RETRO_DEVICE_JOYPAD);
+
+	/* A pad given to port 2 for an earlier game is still in it: the core
+	 * stays loaded between games. Taken back to the plain one, and otherwise
+	 * port 2 is left as the core has it until somebody plays there. */
+	if (c->pad2) c->set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+	c->pad2 = false;
+	g_pad2 = -1;
+	g_sticks_on[1] = false;
+	diatom_port_input_sticks_use(1, false);
+	diatom_env_player2_tick(c);
+}
+
+void diatom_env_player2(bool on)
+{
+	g_two = on;
+	diatom_port_input_player2(on);
+}
+
+bool diatom_env_player2_get(void) { return g_two; }
+
+/* Changing the pad in a port is, to a game, somebody unplugging one and
+ * plugging in another, so it is done only when it has to be: sticks found
+ * once are kept until the game ends or the second player goes, and a gamepad
+ * that drops out for a moment does not become another pad. */
+void diatom_env_player2_tick(diatom_core *c)
+{
+	int16_t axes[4];
+	int want = RETRO_DEVICE_JOYPAD;
+
+	if (!g_two && g_pad2 < 0) return;
+	g_sticks_on[1] = g_two && c->stick_pad &&
+	                 (g_sticks_on[1] || diatom_port_input_sticks(1, axes));
+	if (g_sticks_on[1]) want = (int)c->stick_pad;
+	if (want == g_pad2) return;
+	g_pad2 = want;
+	c->pad2 = true;
+	diatom_port_input_sticks_use(1, g_sticks_on[1]);
+	c->set_controller_port_device(1, (unsigned)want);
 }
 
 /* ---- discs ---------------------------------------------------------------- */

@@ -47,6 +47,7 @@ typedef struct {
 	bool          disk_known;
 	/* The pad it has with two sticks, a DualShock, or 0. Said once too. */
 	unsigned      stick_pad;
+	bool          pad2;      /* port 2 has been given a pad, by us */
 
 	void   (*set_environment)(retro_environment_t);
 	void   (*set_video_refresh)(retro_video_refresh_t);
@@ -107,9 +108,16 @@ const char *diatom_env_save_dir(void);
 void diatom_env_pixfmt_begin(void);
 void diatom_env_pixfmt_settle(diatom_core *c);
 
-/* Player 1's pad (src/env.c): the core's one with sticks where it has one and
- * the device does too, and the plain joypad otherwise. After the game loads. */
+/* The players' pads (src/env.c): the core's one with sticks where it has one
+ * and the player does too, and the plain joypad otherwise. After the game
+ * loads. */
 void diatom_env_pad_set(diatom_core *c);
+/* Whether there is a second player, on a gamepad. Held across games. */
+void diatom_env_player2(bool on);
+bool diatom_env_player2_get(void);
+/* Once a frame, between frames: gives the core player 2's pad when there is
+ * one, whenever it comes, and the one with sticks when the gamepad has them. */
+void diatom_env_player2_tick(diatom_core *c);
 
 /* Discs (src/env.c). begin before a core can declare its drive, take after. */
 void diatom_disc_begin(void);
@@ -128,8 +136,8 @@ bool diatom_env_new_geometry(int *w, int *h, double *aspect);   /* consumes the 
 /* Buttons the host is using for itself this frame and the core must not see.
  * Diatom owns MENU outright (it never appears in the retropad map); this is
  * for keys that are normally the core's but are currently part of a host
- * chord. */
-void diatom_env_suppress(uint32_t mask);
+ * chord. Per player, 0 or 1. */
+void diatom_env_suppress(int player, uint32_t mask);
 
 /* Silence a core's DEBUG/INFO chatter once a game is running, and log each of
  * its warnings only the first time. See core_log in env.c for the measurements
@@ -206,6 +214,8 @@ typedef enum {
 	DIATOM_MSG_PREMAP,     /* the launcher has drawn: map the cores now */
 	DIATOM_MSG_LOWBATTERY,   /* report whether the low-battery disc is shown */
 	DIATOM_MSG_SETLOWBATTERY,/* show it over the game, or not: `on`, `blink` */
+	DIATOM_MSG_PLAYER2,      /* report whether a gamepad is player 2 */
+	DIATOM_MSG_SETPLAYER2,   /* make it that, or player 1 again: `on` */
 	/* The launcher went away - or was displaced by a newer one, which means
 	 * the same thing. The game keeps running. */
 	DIATOM_MSG_HANGUP

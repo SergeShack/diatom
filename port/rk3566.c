@@ -247,7 +247,7 @@ static int      g_keys_fd = -1;     /* the volume keys: "gpio-keys-vol" */
 static int      g_jack_fd = -1;     /* the codec's jack switch */
 static uint32_t g_buttons;
 static uint32_t g_stick;            /* the left stick, as d-pad buttons */
-static bool     g_sticks_used;      /* the core reads them: not the d-pad too */
+static bool     g_sticks_used[2];   /* the core reads a player's: not the d-pad too */
 static bool     g_input_debug;
 
 /* Kernel code -> Diatom button.
@@ -1512,7 +1512,8 @@ static void poll_stick(void)
 /* ---------- gamepads that come and go -------------------------------------- */
 
 /* A Bluetooth or USB gamepad, added to the device's own as the same player:
- * its buttons and the device's are one set, as if either were the other. Its
+ * its buttons and the device's are one set, as if either were the other. Or,
+ * once the host has asked for a second player, one of them is that. Its
  * buttons by position, as Linux names a gamepad's, which is where they are on
  * this one: the one at the bottom is B, at the right A. Its d-pad is a hat on
  * most, its left stick a d-pad as the device's is, and its Home (PS, Guide)
@@ -1526,8 +1527,38 @@ static struct ext_pad {
 	uint32_t buttons, hat, stick;
 	struct { int mid, half; } axis[2];
 	bool     generic;   /* hid-generic's: its buttons in HID order */
+	bool     second;    /* player 2's */
+	unsigned since;     /* which connected first: lower is earlier */
 } g_ext[EXT_MAX] = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } };
 static struct timespec g_input_dir;   /* /dev/input's mtime, as last seen */
+static bool     g_player2;            /* a gamepad is to be player 2 */
+static unsigned g_ext_count;          /* gamepads ever connected */
+
+static bool ext_second(void)
+{
+	int i;
+
+	for (i = 0; i < EXT_MAX; i++)
+		if (g_ext[i].fd >= 0 && g_ext[i].second) return true;
+	return false;
+}
+
+/* Of the gamepads here already, the one that has been here longest. After
+ * that only one that comes while nobody is player 2 is given the place
+ * (ext_scan): a pad that drops out leaves the others who they were. */
+void diatom_port_input_player2(bool on)
+{
+	struct ext_pad *first = NULL;
+	int i;
+
+	if (on == g_player2) return;
+	g_player2 = on;
+	for (i = 0; i < EXT_MAX; i++) {
+		g_ext[i].second = false;
+		if (g_ext[i].fd >= 0 && (!first || g_ext[i].since < first->since)) first = &g_ext[i];
+	}
+	if (on && first) first->second = true;
+}
 
 static dev_t fd_dev(int fd)
 {
@@ -1618,10 +1649,13 @@ static void ext_scan(void)
 		g_ext[slot].fd = fd;
 		g_ext[slot].dev = st.st_rdev;
 		g_ext[slot].generic = ext_generic(i);
+		g_ext[slot].since = g_ext_count++;
+		g_ext[slot].second = g_player2 && !ext_second();
 		ext_resync(&g_ext[slot]);
 		name[0] = '\0';
 		ioctl(fd, EVIOCGNAME(sizeof name), name);
-		port_logf(DIATOM_LOG_INFO, "rk3566: gamepad \"%s\" (event%d) as player 1", name, i);
+		port_logf(DIATOM_LOG_INFO, "rk3566: gamepad \"%s\" (event%d) as player %d", name, i,
+		          g_ext[slot].second ? 2 : 1);
 	}
 }
 
@@ -1629,6 +1663,7 @@ static void ext_close(struct ext_pad *e)
 {
 	close(e->fd);
 	e->fd = -1;
+	e->second = false;
 	e->buttons = e->hat = e->stick = 0;
 	/* And look again at the next poll. A pad that drops and comes back
 	 * gets the same event number, and so the same device number: seen
@@ -1683,15 +1718,22 @@ static void ext_poll(struct ext_pad *e)
 	if (n < 0 && errno != EAGAIN) ext_close(e);    /* ENODEV: it went */
 }
 
-static uint32_t ext_state(void)
+static uint32_t ext_state(int player)
 {
+	const uint32_t menu = DIATOM_BIT(DIATOM_BTN_MENU);
 	uint32_t s = 0;
 	int i;
 
-	for (i = 0; i < EXT_MAX; i++)
-		if (g_ext[i].fd >= 0)
-			s |= g_ext[i].buttons | g_ext[i].hat | (g_sticks_used ? 0 : g_ext[i].stick);
-	return s;
+	for (i = 0; i < EXT_MAX; i++) {
+		const struct ext_pad *e = &g_ext[i];
+
+		if (e->fd < 0) continue;
+		if (e->second == (player == 1))
+			s |= e->buttons | e->hat | (g_sticks_used[player] ? 0 : e->stick);
+		else if (player == 0)
+			s |= e->buttons & menu;      /* the host's, whoever presses it */
+	}
+	return player == 0 ? s : s & ~menu;
 }
 
 void diatom_port_input_poll(void)
@@ -1735,9 +1777,10 @@ void diatom_port_input_poll(void)
 	}
 }
 
-uint32_t diatom_port_input_state(void)
+uint32_t diatom_port_input_state(int player)
 {
-	return g_buttons | (g_sticks_used ? 0 : g_stick) | ext_state();
+	if (player) return ext_state(1);
+	return g_buttons | (g_sticks_used[0] ? 0 : g_stick) | ext_state(0);
 }
 
 /* ---------- the sticks, for a core that reads them -------------------------- */
@@ -1787,8 +1830,8 @@ static bool sticks_read(int fd, int16_t axes[4])
 }
 
 /* The device's own and a gamepad's are one pair, as their buttons are one set:
- * whichever is pushed further */
-bool diatom_port_input_sticks(int16_t axes[4])
+ * whichever is pushed further. Player 2's are the gamepad's alone. */
+bool diatom_port_input_sticks(int player, int16_t axes[4])
 {
 	bool any = false;
 	int i, s;
@@ -1797,6 +1840,7 @@ bool diatom_port_input_sticks(int16_t axes[4])
 	for (i = -1; i < EXT_MAX; i++) {
 		int16_t a[4] = { 0 };
 
+		if ((i >= 0 && g_ext[i].second) != (player == 1)) continue;
 		if (!sticks_read(i < 0 ? g_stick_fd : g_ext[i].fd, a)) continue;
 		any = true;
 		for (s = 0; s < 4; s += 2)
@@ -1808,7 +1852,7 @@ bool diatom_port_input_sticks(int16_t axes[4])
 	return any;
 }
 
-void diatom_port_input_sticks_use(bool on) { g_sticks_used = on; }
+void diatom_port_input_sticks_use(int player, bool on) { g_sticks_used[player] = on; }
 
 void diatom_port_input_reset(void)
 {
