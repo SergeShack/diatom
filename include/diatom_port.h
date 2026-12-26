@@ -67,12 +67,14 @@ typedef struct {
  * Bit positions within diatom_port_input_state(). Deliberately NOT libretro's
  * RETRO_DEVICE_ID_JOYPAD_*: the near-identity mapping is what keeps libretro.h
  * out of the port. Device quirks - the Brick reporting its front keys as
- * L3/R3, say - are resolved here and never travel upward. */
+ * L3/R3, say - are resolved here and never travel upward: L3 and R3 are a
+ * stick pressed in, and only a port with sticks reports them. */
 enum {
 	DIATOM_BTN_UP = 0, DIATOM_BTN_DOWN, DIATOM_BTN_LEFT, DIATOM_BTN_RIGHT,
 	DIATOM_BTN_A, DIATOM_BTN_B, DIATOM_BTN_X, DIATOM_BTN_Y,
 	DIATOM_BTN_L1, DIATOM_BTN_R1, DIATOM_BTN_L2, DIATOM_BTN_R2,
 	DIATOM_BTN_SELECT, DIATOM_BTN_START,
+	DIATOM_BTN_L3, DIATOM_BTN_R3,
 	/* Diatom's own key: never forwarded to a core. The port REPORTS it like
 	 * any other button and does not act on it - what MENU means is host
 	 * policy, and it differs by mode. Standalone it ends the session; under

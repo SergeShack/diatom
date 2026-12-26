@@ -264,6 +264,7 @@ static struct { int code; int btn; } keymap[] = {
 	{ BTN_TL,         DIATOM_BTN_L1 },    { BTN_TR,         DIATOM_BTN_R1 },
 	{ BTN_TL2,        DIATOM_BTN_L2 },    { BTN_TR2,        DIATOM_BTN_R2 },
 	{ BTN_SELECT,     DIATOM_BTN_SELECT },{ BTN_START,      DIATOM_BTN_START },
+	{ BTN_THUMBL,     DIATOM_BTN_L3 },    { BTN_THUMBR,     DIATOM_BTN_R3 },
 	{ BTN_C,          DIATOM_BTN_R1 },    { BTN_Z,          DIATOM_BTN_L1 },
 	{ BTN_BACK,       DIATOM_BTN_MENU },
 };
