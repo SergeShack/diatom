@@ -44,7 +44,7 @@ This fork adds `PORT=rk3566`, for the Anbernic RG353VS and RG ARC-D, two more
 cores there, Yabanjin for the Saturn and PCSX ReARMed for the PlayStation,
 changing the disc of a game on several, sticks for a core that has a
 DualShock, a second player on a gamepad, and the RG ARC-D's six buttons as the
-Genesis pad's.
+Genesis pad's. MENU+L1, held, rewinds, on every port.
 
 `make check` is not advice. It fails on a port including `libretro.h`,
 on documented core measurements describing binaries the

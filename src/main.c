@@ -646,6 +646,18 @@ static void speed_emit(void)
 	if (diatom_proto_connected()) diatom_proto_send("SPEED\tx=%d", g_speed);
 }
 
+/* Rewind, held on MENU+L1. `REWIND state=on|off|none`: on and off as it starts
+ * and stops, none when it is asked of a game that has none, and off or none as
+ * the reply to `REWIND`. */
+static bool g_rewinding;
+
+static void rewind_emit(void)
+{
+	if (diatom_proto_connected())
+		diatom_proto_send("REWIND\tstate=%s", g_rewinding ? "on" :
+		                  diatom_rewind_available() ? "off" : "none");
+}
+
 static bool take_pause_request(void)
 {
 	bool v = g_pause_requested;
@@ -1133,6 +1145,7 @@ static bool state_plane_msg(const diatom_msg *m)
 		diatom_port_audio_start();
 		return true;
 	case DIATOM_MSG_SPEED:    speed_emit();      return true;
+	case DIATOM_MSG_REWIND:   rewind_emit();     return true;
 	case DIATOM_MSG_DISPLAY:
 		/* apply_display is what emits, so ask it to restate the current one
 		 * rather than growing a second path that could disagree with it. */
@@ -1151,6 +1164,8 @@ static bool state_plane_msg(const diatom_msg *m)
 	case DIATOM_MSG_SETDISC:
 		if (!diatom_disc_set(g_core, m->index - 1, false))
 			diatom_port_log(DIATOM_LOG_WARN, "disc: not changed");
+		else
+			diatom_rewind_clear();   /* the states behind want the other disc */
 		disc_emit();
 		return true;
 	case DIATOM_MSG_CHEEVOS: diatom_cheevos_emit(); return true;
@@ -1191,7 +1206,9 @@ static int run_session_inner(const diatom_session *sn)
 	uint64_t t_start, paused_us = 0;   /* menu time, excluded from the rate */
 	uint32_t buttons = 0, prev_buttons = 0, held_at_entry = 0;
 	uint32_t held2 = 0;         /* held_at_entry, player 2's */
-	uint32_t chord_hold = 0;    /* R1, while it belongs to MENU+R1 */
+	uint32_t chord_hold = 0;    /* L1 and R1, while they belong to MENU */
+	long     rewind_turns = 0;  /* refreshes since this rewind began */
+	bool     late = false;      /* the loop is behind: no time for extras */
 	bool     menu_armed = false, menu_chorded = false;
 	long     fast_frames = 0, fast_turns = 0, fast_unshown = 0;
 	/* What a core frame costs, run to be shown and run to be skipped, kept
@@ -1221,6 +1238,7 @@ static int run_session_inner(const diatom_session *sn)
 	/* Per-game state that must not carry over from the previous session. */
 	g_speed = 1;
 	g_audio_fast = false;
+	g_rewinding = false;
 	g_present_frames = 0;
 	g_present_us = 0;
 	g_frame_w = g_frame_h = 0;
@@ -1474,6 +1492,8 @@ static int run_session_inner(const diatom_session *sn)
 		       (diatom_port_now_us() - w0) / 1000.0);
 	}
 
+	diatom_rewind_start(frame_us);
+
 	t_start = diatom_port_now_us();
 	next_us = (double)t_start;
 	step_t0 = t_start;
@@ -1496,13 +1516,14 @@ static int run_session_inner(const diatom_session *sn)
 		diatom_port_fast_clock(fast);
 		const uint64_t batch_t0 = diatom_port_now_us();
 		const double budget = periods * frame_us - FAST_MARGIN_US -
+		                      diatom_rewind_cost_us() -
 		                      (g_present_frames ? (double)g_present_us /
 		                                          (double)g_present_frames
 		                                        : FAST_PRESENT_GUESS_US);
 		int ran = 0;
 
 		g_frame_fresh = false;
-		g_audio_fast = fast;
+		g_audio_fast = fast || g_rewinding;
 		/* Only the last frame of a turn is drawn on the panel, so fast, a core
 		 * with a frameskip runs the frames before it unshown and skips their
 		 * drawing (env.c, diatom_env_frame_shown). A frame runs unshown while
@@ -1520,7 +1541,18 @@ static int run_session_inner(const diatom_session *sn)
 		 * before, measured 2026-10-27. Each cost is now the whole step's, on
 		 * the wall clock, as the old rule's always was. */
 		const bool skips = fast && diatom_env_frame_skippable();
-		for (;;) {
+		/* Rewinding, a turn goes back a step and runs one frame from there,
+		 * to have its picture. It is not a frame of the game's: the next step
+		 * undoes it, so achievements don't see it. Where the history ends, the
+		 * picture stays. */
+		if (g_rewinding) {
+			if (rewind_turns++ % diatom_rewind_turns() == 0 &&
+			    diatom_rewind_back(g_core)) {
+				diatom_env_frame_shown(true);
+				g_core->run();
+			}
+			frames++;
+		} else for (;;) {
 			bool     shown = true;
 			uint64_t s0 = diatom_port_now_us();
 			double   cost;
@@ -1561,10 +1593,13 @@ static int run_session_inner(const diatom_session *sn)
 				if (spent + spent / ran > budget) break;
 			}
 		}
-		step_frames += ran;
-		step_periods += periods;
+		if (!g_rewinding) {
+			step_frames += ran;
+			step_periods += periods;
+			diatom_rewind_frames(g_core, ran, late);
+		}
 
-		if (fast) {
+		if (fast || g_rewinding) {
 			/* Silence for the time this turn stands for, so the queue holds
 			 * its target and the rate control never sees fast forward. At the
 			 * rate the resampler is using, which is not always the announced
@@ -1574,6 +1609,8 @@ static int run_session_inner(const diatom_session *sn)
 
 			if (n > 4096) n = 4096;
 			diatom_audio_push(quiet, n);
+		}
+		if (fast) {
 			fast_frames += ran;
 			fast_turns++;
 		}
@@ -1639,7 +1676,9 @@ static int run_session_inner(const diatom_session *sn)
 			g_present_frames++;
 		}
 
-		diatom_save_tick();
+		/* A battery save goes back with the game, and only the one it stops
+		 * at is written. */
+		if (!g_rewinding) diatom_save_tick();
 		diatom_disc_tick(g_core);
 
 		if (diatom_proto_active()) {
@@ -1708,19 +1747,22 @@ static int run_session_inner(const diatom_session *sn)
 		held_at_entry &= buttons;
 		held2 &= diatom_port_input_state(1);
 
-		/* R1 belongs to MENU+R1 from the moment MENU is down - not from when
-		 * R1 is, so the frame R1 goes down cannot leak into the game - and
-		 * stays hidden after MENU is let go, until R1 is too. */
-		if (buttons & DIATOM_BIT(DIATOM_BTN_MENU)) chord_hold = DIATOM_BIT(DIATOM_BTN_R1);
-		else                                       chord_hold &= buttons;
+		/* L1 and R1 belong to MENU+L1 and MENU+R1 from the moment MENU is
+		 * down - not from when they are, so the frame one goes down cannot
+		 * leak into the game - and stay hidden after MENU is let go, until
+		 * they are too. */
+		if (buttons & DIATOM_BIT(DIATOM_BTN_MENU))
+			chord_hold = DIATOM_BIT(DIATOM_BTN_L1) | DIATOM_BIT(DIATOM_BTN_R1);
+		else
+			chord_hold &= buttons;
 
 		/* The single writer. Every reason to hide a button from the core is
 		 * composed here, so no reason can clear another. */
 		diatom_env_suppress(0, held_at_entry | chord_hold);
 		diatom_env_suppress(1, held2);
 
-		/* MENU+R1 steps the speed. MENU is a modifier, so it is armed by its
-		 * press and acts on its RELEASE. */
+		/* MENU+R1 steps the speed, and MENU+L1 rewinds while held. MENU is
+		 * a modifier, so it is armed by its press and acts on its RELEASE. */
 		{
 			uint32_t pressed = buttons & ~prev_buttons;
 
@@ -1748,6 +1790,35 @@ static int run_session_inner(const diatom_session *sn)
 				step_frames = step_periods = 0;
 				step_t0 = diatom_port_now_us();
 				step_drop0 = diatom_audio_dropped();
+			}
+
+			if ((buttons & DIATOM_BIT(DIATOM_BTN_MENU)) &&
+			    (pressed & DIATOM_BIT(DIATOM_BTN_L1))) {
+				menu_chorded = true;
+				g_rewinding = diatom_rewind_available();
+				rewind_turns = 0;
+				/* Back to the game's own speed: whoever goes back means to
+				 * play it again, not to have it run off. */
+				if (g_rewinding && g_speed > 1) {
+					step_report(g_speed, step_frames, step_periods,
+					            diatom_port_now_us() - step_t0,
+					            diatom_audio_dropped() - step_drop0);
+					g_speed = 1;
+					speed_emit();
+					step_frames = step_periods = 0;
+					step_t0 = diatom_port_now_us();
+					step_drop0 = diatom_audio_dropped();
+				}
+				rewind_emit();
+			}
+			if (g_rewinding && (g_pause_requested ||
+			    !(buttons & DIATOM_BIT(DIATOM_BTN_MENU)) ||
+			    !(buttons & DIATOM_BIT(DIATOM_BTN_L1)))) {
+				g_rewinding = false;
+				/* As after a loaded state: progress from what was undone
+				 * must not count. */
+				diatom_cheevos_runtime_reset();
+				rewind_emit();
 			}
 		}
 
@@ -1849,6 +1920,7 @@ static int run_session_inner(const diatom_session *sn)
 
 		next_us += frame_us * periods;
 		now = diatom_port_now_us();
+		late = (double)now - next_us > frame_us;
 
 		if (next_us > (double)now) {
 			struct timespec ts;
@@ -1876,6 +1948,9 @@ static int run_session_inner(const diatom_session *sn)
 	if (g_terminate)
 		printf("diatom: terminated by signal; saving\n");
 	diatom_port_fast_clock(false);
+
+	g_rewinding = false;
+	diatom_rewind_stop();
 
 	/* Both paths, and in this order: the game's own save first, because losing
 	 * it is a defect, then the state, which is a convenience. */

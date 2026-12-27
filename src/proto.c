@@ -191,6 +191,7 @@ static void parse_line(char *line, diatom_msg *out)
 	else if (!strcmp(field, "QUIET"))      out->kind = DIATOM_MSG_QUIET;
 	else if (!strcmp(field, "SETQUIET"))   out->kind = DIATOM_MSG_SETQUIET;
 	else if (!strcmp(field, "SPEED"))      out->kind = DIATOM_MSG_SPEED;
+	else if (!strcmp(field, "REWIND"))     out->kind = DIATOM_MSG_REWIND;
 	else if (!strcmp(field, "CHANNELS"))   out->kind = DIATOM_MSG_CHANNELS;
 	else if (!strcmp(field, "SETCHANNELS"))out->kind = DIATOM_MSG_SETCHANNELS;
 	else if (!strcmp(field, "PREMAP"))     out->kind = DIATOM_MSG_PREMAP;
@@ -378,7 +379,10 @@ diatom_msg_kind diatom_proto_poll(diatom_msg *out, int timeout_ms, bool running)
 		 * launcher can tell whether the disc will be drawn. */
 		/* proto=11 adds the second player. Additive: an old Diatom ignores
 		 * SETPLAYER2 and every gamepad is player 1, as before. */
-		diatom_proto_send("READY\tproto=11\tstate=%s", running ? "running" : "idle");
+		/* proto=12 adds rewind, on MENU+L1. Additive - an old launcher ignores
+		 * REWIND - and bumped for fast forward's reason: a new one can tell
+		 * whether the button will answer. */
+		diatom_proto_send("READY\tproto=12\tstate=%s", running ? "running" : "idle");
 		/* A displaced launcher is a vanished one, and every loop already
 		 * knows what that means - the in-game menu resumes the game. Said
 		 * after READY, so the new launcher hears where things stand first. */

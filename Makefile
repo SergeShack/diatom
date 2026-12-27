@@ -27,7 +27,7 @@ LDFLAGS += -lz
 # Objects live under build/$(PORT)/ so host and cross builds cannot collide:
 # a leftover x86 main.o in a device link fails late and confusingly.
 BUILD := build/$(PORT)
-SRC   := src/main.c src/cheevos.c src/core.c src/env.c src/scale.c src/audio.c src/save.c src/proto.c src/options.c src/zip.c src/levels.c port/$(PORT).c
+SRC   := src/main.c src/cheevos.c src/core.c src/env.c src/scale.c src/audio.c src/save.c src/proto.c src/options.c src/zip.c src/levels.c src/rewind.c port/$(PORT).c
 OBJ   := $(SRC:%.c=$(BUILD)/%.o)
 BIN   := $(BUILD)/diatom
 CONFORM := $(BUILD)/diatom-conform
@@ -100,7 +100,7 @@ ifneq ($(filter pixel2 rk3566,$(PORT)),)
 endif
 
 .PHONY: all clean check check-seam check-proto check-port check-save check-options check-core \
-        check-cheevos check-asan stub run-stub
+        check-cheevos check-rewind check-asan stub run-stub
 
 all: $(BIN)
 
@@ -132,7 +132,7 @@ $(BUILD)/%.o: %.c
 # backend exists. Cheap to check, so check it.
 # Mechanical checks, each guarding a rule that decays the moment nothing fails
 # when it is broken: check-seam has held since day one for exactly that reason.
-check: check-seam check-cheevos check-proto check-port check-stateplane check-save check-options check-core
+check: check-seam check-cheevos check-proto check-port check-stateplane check-save check-options check-core check-rewind
 
 # The checks that run without SDL, built with AddressSanitizer and
 # UndefinedBehaviorSanitizer into build/asan, so an overrun, a use after free
@@ -259,6 +259,18 @@ $(CORE_TEST): test/core_test.c src/core.c src/diatom.h
 	@mkdir -p $(BUILD)
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -O2 \
 	      -Iinclude -Isrc -I$(RC_DIR)/include -o $@ test/core_test.c -lpthread -ldl
+
+# Rewind against a core that is a block of bytes: every step back is the state
+# it was, through growing states and a ring gone round many times.
+REWIND_TEST := $(BUILD)/rewind-test
+
+check-rewind: $(REWIND_TEST)
+	@./$(REWIND_TEST)
+
+$(REWIND_TEST): test/rewind_test.c src/rewind.c src/diatom.h
+	@mkdir -p $(BUILD)
+	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -O2 \
+	      -Iinclude -Isrc -o $@ test/rewind_test.c -lpthread
 
 $(OPTIONS_TEST): test/options_test.c src/options.c src/diatom.h
 	@mkdir -p $(BUILD)

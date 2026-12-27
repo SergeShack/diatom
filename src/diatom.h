@@ -209,6 +209,7 @@ typedef enum {
 	DIATOM_MSG_QUIET,      /* report whether the game's own sound is held silent */
 	DIATOM_MSG_SETQUIET,   /* hold it silent, or let it play: `on` = 1 | 0 */
 	DIATOM_MSG_SPEED,      /* report the fast-forward step, 1 to 4 */
+	DIATOM_MSG_REWIND,     /* report whether this game can be rewound */
 	DIATOM_MSG_CHANNELS,   /* report which ears hear what */
 	DIATOM_MSG_SETCHANNELS,/* set it: `dmode` = stereo | mono | left | right */
 	DIATOM_MSG_PREMAP,     /* the launcher has drawn: map the cores now */
@@ -308,6 +309,22 @@ void diatom_save_flush(void);      /* synchronous; exit and signal paths */
 void diatom_save_shutdown(void);
 bool diatom_state_save(diatom_core *c, const char *path);
 bool diatom_state_load(diatom_core *c, const char *path);
+
+/* rewind.c - the last minutes of a game, in memory, to be played backwards.
+ *
+ * start at each game, stop at its end. _frames says that so many frames ran,
+ * and keeps the state when one is due; `late`, when the loop is behind, puts
+ * that off. _back puts the core at the state before, and is false when there is
+ * none: the caller then runs one frame to see it. Going back at twice the
+ * game's speed is one step every _turns refreshes. */
+void   diatom_rewind_start(double frame_us);
+void   diatom_rewind_stop(void);
+void   diatom_rewind_clear(void);         /* forget: what came before no longer fits */
+bool   diatom_rewind_available(void);
+double diatom_rewind_cost_us(void);       /* one capture, on the frame loop's thread */
+void   diatom_rewind_frames(diatom_core *c, int frames, bool late);
+int    diatom_rewind_turns(void);
+bool   diatom_rewind_back(diatom_core *c);
 
 /* scale.c - geometry is arithmetic and lives here, once, so every port agrees.
  * Performing the blit is hardware and belongs to the port.
