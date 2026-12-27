@@ -209,6 +209,10 @@ bool diatom_port_init(diatom_port_caps *out)
 	return true;
 }
 
+void diatom_port_crashed(void) { }
+
+void diatom_port_full_speed(bool on) { (void)on; }
+
 void diatom_port_shutdown(void)
 {
 	if (g_audio)    SDL_CloseAudioDevice(g_audio);

@@ -88,6 +88,15 @@ enum {
 bool diatom_port_init(diatom_port_caps *out);
 void diatom_port_shutdown(void);
 
+/* The process is dying in a signal handler: let go of what the launcher takes
+ * back the moment it hears, the display above all, and put back what outlives
+ * the process. Only async-signal-safe calls. */
+void diatom_port_crashed(void);
+
+/* The processor and the GPU at their top clocks while `on`, for a program that
+ * needs them there. Nothing on a port that has no say in it. */
+void diatom_port_full_speed(bool on);
+
 /* Called AFTER retro_run returns, never from inside the core's video callback.
  * The host owns `src` and has already computed `dst`; the port blits.
  * src == NULL means "repeat the previous frame" (the core signaled a dupe).

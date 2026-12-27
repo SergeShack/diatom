@@ -18,10 +18,13 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
-#include <pthread.h>
+#ifdef __linux__
+#include <ucontext.h>
+#endif
 #include <unistd.h>
 
 #include "cheevos.h"
+#include "threads.h"
 #include "diatom.h"
 #include "levels.h"
 
@@ -300,14 +303,116 @@ static const struct {
 	{ SIGABRT, "EXIT\treason=crash\tsignal=SIGABRT\n", "ERROR\tcode=crash\tmsg=SIGABRT\n" },
 };
 
+/* Where it died, for the log, which is all there is of it on a device that keeps
+ * no core dump: the address that faulted, the thread, the registers, and the
+ * files that the code there and its caller are from. By hand, with write() and
+ * nothing else, as printf may not be called here. */
+static void crash_text(const char *s)
+{
+	size_t n = 0;
+
+	while (s[n]) n++;
+	if (write(2, s, n) < 0) { /* nothing to be done */ }
+}
+
+static void crash_hex(const char *name, uint64_t v)
+{
+	char out[19];
+	int i;
+
+	for (i = 0; i < 16; i++) out[i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+	out[16] = 0;
+	crash_text(name);
+	crash_text(out);
+}
+
+#if defined(__linux__) && defined(__aarch64__)
+/* The line of /proc/self/maps that `at` is in */
+static void crash_map(const char *name, uint64_t at)
+{
+	static char buf[4096], line[512];
+	size_t len = 0;
+	ssize_t got, i;
+	int fd = open("/proc/self/maps", O_RDONLY);
+
+	crash_text(name);
+	while (fd >= 0 && (got = read(fd, buf, sizeof buf)) > 0)
+		for (i = 0; i < got; i++) {
+			uint64_t v[2] = { 0, 0 };
+			int which = 0;
+			size_t k;
+
+			if (len < sizeof line - 2) line[len++] = buf[i];
+			if (buf[i] != '\n') continue;
+			line[len] = 0;
+			for (k = 0; k < len && line[k] != ' '; k++) {
+				char c = line[k];
+				if (c == '-') which = 1;
+				else v[which] = v[which] << 4 | (uint64_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+			}
+			len = 0;
+			if (at < v[0] || at >= v[1]) continue;
+			crash_text(line);
+			close(fd);
+			return;
+		}
+	if (fd >= 0) close(fd);
+	crash_text("nothing mapped\n");
+}
+#endif
+
+static void crash_where(int sig, siginfo_t *info, void *context)
+{
+	(void)context;
+	crash_hex("diatom: crash: signal ", (uint64_t)sig);
+	crash_hex(" at address ", (uint64_t)(uintptr_t)info->si_addr);
+#ifdef __linux__
+	{
+		static char name[32];
+		int fd = open("/proc/thread-self/comm", O_RDONLY);
+
+		if (fd >= 0) {
+			if (read(fd, name, sizeof name - 1) > 0) {
+				crash_text(" in thread ");
+				crash_text(name);
+			}
+			close(fd);
+		}
+	}
+#endif
+	crash_text("\n");
+#if defined(__linux__) && defined(__aarch64__)
+	{
+		const mcontext_t *m = &((const ucontext_t *)context)->uc_mcontext;
+		static char reg[] = " x00=";
+		int i;
+
+		crash_hex("diatom: crash: pc=", m->pc);
+		crash_hex(" sp=", m->sp);
+		for (i = 0; i < 31; i++) {
+			reg[2] = (char)('0' + i / 10);
+			reg[3] = (char)('0' + i % 10);
+			crash_hex(reg, m->regs[i]);
+		}
+		crash_text("\n");
+		crash_map("diatom: crash: pc in ", m->pc);
+		crash_map("diatom: crash: lr in ", m->regs[30]);
+	}
+#endif
+}
+
 /* Deliberately no diatom_port_present_stop() below. It waits on a condition
  * variable, which is not async-signal-safe, and a crashed game that tears on
  * its way out is a far better outcome than one that deadlocks in a signal
  * handler with the display held. The tear is milliseconds; the deadlock would
  * be a power cycle. */
-static void on_crash(int sig)
+static void on_crash(int sig, siginfo_t *info, void *context)
 {
 	size_t i;
+
+	/* The display before the word that it is free: the launcher takes it the
+	 * moment it reads EXIT, and this process may be some time in dying. */
+	diatom_port_crashed();
 
 	/* PHASE_IDLE says no game was in flight, so there is nothing to report
 	 * about one. Diatom dying between sessions reaches the launcher as the
@@ -330,6 +435,7 @@ static void on_crash(int sig)
 	 * signal() and raise() are both on the async-signal-safe list; sigaction()
 	 * with a memset struct is not, which is why the older-looking call is the
 	 * correct one here. */
+	crash_where(sig, info, context);
 	signal(sig, SIG_DFL);
 	raise(sig);
 }
@@ -382,8 +488,8 @@ static void install_crash_handlers(void)
 	sigaltstack(&ss, NULL);
 
 	memset(&sa, 0, sizeof sa);
-	sa.sa_handler = on_crash;
-	sa.sa_flags   = SA_ONSTACK;
+	sa.sa_sigaction = on_crash;
+	sa.sa_flags     = SA_ONSTACK | SA_SIGINFO;
 	/* Block everything for the duration: a second fault inside the handler
 	 * then cannot re-enter it, and the kernel kills us outright instead. That
 	 * is the right outcome - it is already the second failure. */
@@ -1410,8 +1516,8 @@ static int run_session_inner(const diatom_session *sn)
 	 *
 	 * Except a DualShock, which a PlayStation game reads its sticks from:
 	 * that one is asked for, on a device with sticks (diatom_env_pad_set). */
-	diatom_port_input_n64(sn->tag && !strcmp(sn->tag, "N64"));
-	diatom_env_sticks_plain(sn->tag && !strcmp(sn->tag, "N64"));
+	diatom_port_input_n64(sn->tag && !strncmp(sn->tag, "N64", 3));
+	diatom_env_sticks_plain(sn->tag && !strncmp(sn->tag, "N64", 3));
 	diatom_env_pad_set(g_core);
 
 	/* By the launcher's tag: `console` comes only with achievements, and the
@@ -1446,6 +1552,7 @@ static int run_session_inner(const diatom_session *sn)
 	       (double)av.geometry.aspect_ratio,
 	       av.timing.fps, av.timing.sample_rate, g_caps.audio_rate);
 
+	if (g_core->hw_on) diatom_port_full_speed(true);
 	if (!diatom_core_gl_begin(g_core, av.geometry.max_width, av.geometry.max_height)) {
 		fprintf(stderr, "diatom: no GL framebuffer for the core\n");
 		diatom_save_shutdown();
@@ -1511,6 +1618,7 @@ static int run_session_inner(const diatom_session *sn)
 	 * EXIT: from here the launcher must stop drawing. Announced before the
 	 * warmup, because the warmup already puts frames on the panel. */
 	diatom_proto_send("RUNNING");
+	diatom_threads_mark();
 	g_phase = PHASE_RUNNING;   /* a crash from here on is EXIT, not ERROR */
 
 	/* A set sent with RUN is watched from the first frame. A launcher that is
@@ -2123,6 +2231,7 @@ static int run_session_inner(const diatom_session *sn)
 		diatom_env_core_log_summary();
 	}
 
+	if (g_core->hw_on) diatom_threads_report();
 	diatom_core_stop(g_core);
 	/* No dlclose, but for a core that draws with GL (core.c). */
 
@@ -2166,6 +2275,7 @@ static int run_session(const diatom_session *sn)
 
 	g_phase = PHASE_LOADING;
 	rc = run_session_inner(sn);
+	diatom_port_full_speed(false);
 	g_phase = PHASE_IDLE;
 	return rc;
 }

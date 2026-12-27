@@ -42,6 +42,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2423,6 +2424,54 @@ bool diatom_port_init(diatom_port_caps *out)
 	out->audio_buffer_frames = AUDIO_BUFFER_FRAMES;   /* open or not yet */
 	out->present_blocks      = false;
 	return true;
+}
+
+/* ---- clocks ---- */
+
+/* The lowest clock each may pick, raised to the highest: the governors stay as
+ * the system set them, ondemand's own settings with them, which it would lose
+ * on being changed away from. The thermal limit works on the highest and still
+ * holds. */
+static const struct { const char *lowest, *slow, *fast; } clocks[] = {
+	{ "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+	  "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq",
+	  "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq" },
+	{ "/sys/class/devfreq/fde60000.gpu/min_freq", NULL,
+	  "/sys/class/devfreq/fde60000.gpu/max_freq" },
+};
+static volatile sig_atomic_t g_full_speed;
+
+/* open, read and write only: diatom_port_crashed calls this too */
+static void clock_copy(const char *from, const char *to)
+{
+	char v[32] = "0\n";     /* the GPU's lowest: none asked for */
+	ssize_t n = 2;
+	int fd;
+
+	if (from) {
+		if ((fd = open(from, O_RDONLY | O_CLOEXEC)) < 0) return;
+		n = read(fd, v, sizeof v);
+		close(fd);
+	}
+	if (n <= 0 || (fd = open(to, O_WRONLY | O_CLOEXEC)) < 0) return;
+	if (write(fd, v, (size_t)n) < 0) { /* it stays as it is */ }
+	close(fd);
+}
+
+void diatom_port_full_speed(bool on)
+{
+	size_t i;
+
+	if (!on && !g_full_speed) return;
+	for (i = 0; i < sizeof clocks / sizeof clocks[0]; i++)
+		clock_copy(on ? clocks[i].fast : clocks[i].slow, clocks[i].lowest);
+	g_full_speed = on;
+}
+
+void diatom_port_crashed(void)
+{
+	if (g_have_master) drmDropMaster(g_drm_fd);
+	diatom_port_full_speed(false);
 }
 
 void diatom_port_shutdown(void)
