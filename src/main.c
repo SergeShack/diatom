@@ -1550,6 +1550,11 @@ static int run_session_inner(const diatom_session *sn)
 			    diatom_rewind_back(g_core)) {
 				diatom_env_frame_shown(true);
 				g_core->run();
+			} else {
+				/* The core reads the buttons as it runs. On a turn it
+				 * doesn't, they are read here, or letting go of L1 is
+				 * never seen. */
+				diatom_port_input_poll();
 			}
 			frames++;
 		} else for (;;) {
