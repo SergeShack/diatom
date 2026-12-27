@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "cheevos.h"
@@ -30,6 +31,7 @@ static size_t      g_frame_cap;
 static int         g_frame_w, g_frame_h;
 static size_t      g_frame_pitch;
 static bool        g_frame_fresh;
+static bool        g_frame_gl;     /* it is in the core's GL framebuffer, not here */
 
 /* The state plane, defined below but reachable from the menu loop that comes
  * first. */
@@ -134,6 +136,7 @@ static bool show_overlay(const char *path, unsigned ms)
  * reads, top-down rows because that is what BMP wants for a positive height...
  * negative height, rather - top-down needs biHeight < 0, and getting that
  * wrong renders every card upside down. */
+static bool frame_fetch(void);
 static bool write_preview(const char *path)
 {
 	FILE *f;
@@ -142,6 +145,7 @@ static bool write_preview(const char *path)
 	size_t row = (size_t)w * 3, pad = (4 - (row & 3)) & 3;
 	unsigned int size = 54 + (unsigned int)((row + pad) * (size_t)h);
 
+	if (!frame_fetch()) return false;
 	if (!g_frame || w <= 0 || h <= 0) return false;
 	f = fopen(path, "wb");
 	if (!f) return false;
@@ -165,7 +169,7 @@ static bool write_preview(const char *path)
 		unsigned char px[3] = { 0, 0, 0 };
 
 		for (x = 0; x < w; x++) {
-			if (g_policy.pixfmt == DIATOM_PIX_RGB565) {
+			if (g_policy.pixfmt == DIATOM_PIX_RGB565 && !g_frame_gl) {
 				unsigned v = ((const unsigned short *)src)[x];
 				px[2] = (unsigned char)(((v >> 11) & 0x1f) * 255 / 31);
 				px[1] = (unsigned char)(((v >>  5) & 0x3f) * 255 / 63);
@@ -396,6 +400,9 @@ static void install_crash_handlers(void)
  * opening a menu. */
 #define SETTLE_FRAMES 180
 
+/* Frames a core that draws with GL runs before a state is loaded into it */
+#define GL_STATE_FRAMES 5
+
 /* Display mode state. The BASE geometry is kept because that, not the current
  * geometry, is what a rect is ever computed from: the locked rect's invariant
  * is "never recompute from a mid-run SET_GEOMETRY", which a deliberate
@@ -410,20 +417,37 @@ static diatom_filter g_filter;
 static long     g_present_frames;
 static uint64_t g_present_us;
 
+static bool frame_room(size_t need)
+{
+	void *p;
+
+	if (need <= g_frame_cap) return true;
+	p = realloc(g_frame, need);
+	if (!p) return false;
+	g_frame = p;
+	g_frame_cap = need;
+	return true;
+}
+
+/* The last frame as pixels in g_frame, for a preview: one drawn with GL is read
+ * back from the GPU, which is too slow to do for every frame. */
+static bool frame_fetch(void)
+{
+	if (!g_frame_gl) return true;
+	if (!frame_room((size_t)g_frame_w * (size_t)g_frame_h * 4)) return false;
+	g_frame_pitch = (size_t)g_frame_w * 4;
+	return diatom_port_gl_read(g_frame_w, g_frame_h, g_frame);
+}
+
 /* Called from inside retro_run. Copy and return; do not present here. */
 void diatom_on_video(const void *data, unsigned w, unsigned h, size_t pitch)
 {
-	size_t need;
-
 	if (!data) return;          /* dupe: keep the previous frame */
-	need = pitch * h;
-	if (need > g_frame_cap) {
-		void *p = realloc(g_frame, need);
-		if (!p) return;
-		g_frame = p;
-		g_frame_cap = need;
+	g_frame_gl = data == RETRO_HW_FRAME_BUFFER_VALID;
+	if (!g_frame_gl) {
+		if (!frame_room(pitch * h)) return;
+		memcpy(g_frame, data, pitch * h);
 	}
-	memcpy(g_frame, data, need);
 	g_frame_w = (int)w;
 	g_frame_h = (int)h;
 	g_frame_pitch = pitch;
@@ -448,12 +472,61 @@ static bool g_audio_warmup;
  * loop pushes silence for the time each fast turn stands for. */
 static bool g_audio_fast;
 
-void diatom_on_audio_batch_store(const int16_t *data, size_t frames)
+static void audio_in(const int16_t *data, size_t frames)
 {
 	if (g_audio_fast) return;    /* the frame loop pushes silence instead */
 	diatom_audio_note_input(data, frames);
 	if (g_audio_warmup) return;
 	diatom_audio_push(data, frames);
+}
+
+/* A core that draws with GL may run its game on a thread of its own, and hand
+ * over sound from there while the frame loop is at work on what came before. It
+ * waits here until that core's retro_run is over. A quarter of a second is more
+ * than any frame's; past it the sound is lost, not the memory after it. */
+#define LATER_FRAMES 12000
+static int16_t         g_later[LATER_FRAMES * 2];
+static size_t          g_nlater;
+static pthread_mutex_t g_later_mx = PTHREAD_MUTEX_INITIALIZER;
+
+void diatom_on_audio_batch_store(const int16_t *data, size_t frames)
+{
+	if (!g_core || !g_core->hw_on) {
+		audio_in(data, frames);
+		return;
+	}
+	pthread_mutex_lock(&g_later_mx);
+	if (frames > LATER_FRAMES - g_nlater) frames = LATER_FRAMES - g_nlater;
+	memcpy(g_later + g_nlater * 2, data, frames * 2 * sizeof *data);
+	g_nlater += frames;
+	pthread_mutex_unlock(&g_later_mx);
+}
+
+/* One retro_run, with what such a core needs around it */
+static void core_run(void)
+{
+	static int16_t now[LATER_FRAMES * 2];
+	size_t n;
+
+	diatom_env_input_latch();
+	g_core->run();
+	if (!g_core->hw_on) return;
+	pthread_mutex_lock(&g_later_mx);
+	n = g_nlater;
+	memcpy(now, g_later, n * 2 * sizeof *now);
+	g_nlater = 0;
+	pthread_mutex_unlock(&g_later_mx);
+	if (n) audio_in(now, n);
+}
+
+/* The last frame to the port, if there is a new one */
+static void present_frame(bool fresh)
+{
+	if (!g_frame_gl)
+		diatom_port_present(fresh ? g_frame : NULL, g_frame_w, g_frame_h, g_frame_pitch,
+		                    g_policy.pixfmt, g_dst, g_filter);
+	else if (fresh)
+		diatom_port_gl_present(g_frame_w, g_frame_h, g_dst, g_filter);
 }
 
 static void usage(void)
@@ -1244,6 +1317,8 @@ static int run_session_inner(const diatom_session *sn)
 	g_frame_w = g_frame_h = 0;
 	g_frame_pitch = 0;
 	g_frame_fresh = false;
+	g_frame_gl = false;
+	g_nlater = 0;
 
 	g_core = diatom_core_resident(sn->core);
 	if (!g_core) {
@@ -1335,6 +1410,8 @@ static int run_session_inner(const diatom_session *sn)
 	 *
 	 * Except a DualShock, which a PlayStation game reads its sticks from:
 	 * that one is asked for, on a device with sticks (diatom_env_pad_set). */
+	diatom_port_input_n64(sn->tag && !strcmp(sn->tag, "N64"));
+	diatom_env_sticks_plain(sn->tag && !strcmp(sn->tag, "N64"));
 	diatom_env_pad_set(g_core);
 
 	/* By the launcher's tag: `console` comes only with achievements, and the
@@ -1346,7 +1423,7 @@ static int run_session_inner(const diatom_session *sn)
 	 * to load is not an error, it just means the game starts normally. That
 	 * fallback is what makes resume-by-default safe across a core update. */
 	diatom_save_init(g_core, g_policy.save_dir, sn->rom);
-	if (sn->state_load && !diatom_state_load(g_core, sn->state_load))
+	if (sn->state_load && !g_core->hw_on && !diatom_state_load(g_core, sn->state_load))
 		printf("diatom: no usable state at %s; starting the game normally\n",
 		       sn->state_load);
 
@@ -1368,6 +1445,14 @@ static int run_session_inner(const diatom_session *sn)
 	       av.geometry.max_width, av.geometry.max_height,
 	       (double)av.geometry.aspect_ratio,
 	       av.timing.fps, av.timing.sample_rate, g_caps.audio_rate);
+
+	if (!diatom_core_gl_begin(g_core, av.geometry.max_width, av.geometry.max_height)) {
+		fprintf(stderr, "diatom: no GL framebuffer for the core\n");
+		diatom_save_shutdown();
+		diatom_core_stop(g_core);
+		diatom_proto_send("ERROR\tcode=rom_unreadable\tmsg=no GL framebuffer for the core");
+		return 4;
+	}
 
 	/* The device opens here if the launcher has not had it opened yet: a
 	 * game resumed at power-on comes before the launcher draws. Capacity 0
@@ -1481,11 +1566,19 @@ static int run_session_inner(const diatom_session *sn)
 		uint64_t w0 = diatom_port_now_us();
 		int w;
 		g_audio_warmup = true;
+		/* A core that draws with GL has not started its machine yet, and
+		 * takes no state until it has: so the state goes in here, after a
+		 * few frames nobody sees. */
+		if (sn->state_load && g_core->hw_on) {
+			for (w = 0; w < GL_STATE_FRAMES; w++) core_run();
+			if (!diatom_state_load(g_core, sn->state_load))
+				printf("diatom: no usable state at %s; starting the game normally\n",
+				       sn->state_load);
+			g_frame_fresh = false;
+		}
 		for (w = 0; w < 3; w++) {
-			g_core->run();
-			diatom_port_present(g_frame, g_frame_w, g_frame_h, g_frame_pitch,
-			                    g_policy.pixfmt, g_dst,
-			                    g_filter);
+			core_run();
+			present_frame(g_frame_fresh);
 		}
 		g_audio_warmup = false;
 		printf("diatom: warmup 3 frames in %.1f ms\n",
@@ -1549,7 +1642,7 @@ static int run_session_inner(const diatom_session *sn)
 			if (rewind_turns++ % diatom_rewind_turns() == 0 &&
 			    diatom_rewind_back(g_core)) {
 				diatom_env_frame_shown(true);
-				g_core->run();
+				core_run();
 			} else {
 				/* The core reads the buttons as it runs. On a turn it
 				 * doesn't, they are read here, or letting go of L1 is
@@ -1567,7 +1660,7 @@ static int run_session_inner(const diatom_session *sn)
 				shown = (double)(s0 - batch_t0) + unshown_us + shown_us > budget;
 			diatom_env_frame_shown(shown);
 
-			g_core->run();
+			core_run();
 			frames++;
 			ran++;
 
@@ -1673,10 +1766,7 @@ static int run_session_inner(const diatom_session *sn)
 
 		{
 			uint64_t p0 = diatom_port_now_us();
-			diatom_port_present(g_frame_fresh ? g_frame : NULL,
-			                    g_frame_w, g_frame_h, g_frame_pitch,
-			                    g_policy.pixfmt, g_dst,
-			                    g_filter);
+			present_frame(g_frame_fresh);
 			g_present_us += diatom_port_now_us() - p0;
 			g_present_frames++;
 		}
@@ -2034,7 +2124,7 @@ static int run_session_inner(const diatom_session *sn)
 	}
 
 	diatom_core_stop(g_core);
-	/* No dlclose. Ever. */
+	/* No dlclose, but for a core that draws with GL (core.c). */
 
 	/* Stop presenting BEFORE saying so. The launcher begins drawing the moment
 	 * it reads EXIT, and until this call returned the flip thread could still

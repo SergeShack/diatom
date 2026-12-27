@@ -1,7 +1,7 @@
 /* Loading a core, and its lifecycle.
  *
- * Every core is dlopen'd once and NEVER unloaded. dlclose does not appear in
- * this file, or anywhere else in Diatom.
+ * Every core is dlopen'd once and NEVER unloaded, but for one that draws with
+ * GL: see diatom_core_stop, the only dlclose in Diatom.
  * RTLD_LOCAL always. It is the only thing preventing symbol collision between
  * resident cores - measured, picodrive exports 1069 non-retro_* symbols
  * including a complete static zlib. RTLD_GLOBAL would let its crc32 answer for
@@ -132,8 +132,12 @@ static diatom_core *resident_locked(const char *path)
 	int i;
 
 	for (i = 0; i < g_nresident; i++)
-		if (!strcmp(g_resident_path[i], path))
+		if (!strcmp(g_resident_path[i], path)) {
+			/* Unmapped after its last game */
+			if (!g_resident[i].handle &&
+			    !diatom_core_open(&g_resident[i], g_resident_path[i])) return NULL;
 			return &g_resident[i];
+		}
 
 	if (g_nresident >= MAX_RESIDENT) {
 		fprintf(stderr, "diatom: core registry full (%d)\n", MAX_RESIDENT);
@@ -297,6 +301,30 @@ static void stem_of(const char *path, char *out, size_t n)
 	snprintf(out, n, "%.*s", dot ? (int)(dot - base) : (int)strlen(base), base);
 }
 
+/* A core that draws with GL is not kept. mupen64plus-next ends its emulation,
+ * and lets go of the GL objects it made, only in retro_deinit, and its statics
+ * are not made to go round again: RetroArch, which it is written for, unmaps a
+ * core after every game. So does this. The next game maps it again. */
+static void gl_unmap(diatom_core *c)
+{
+	const char *path = c->path;
+
+	if (c->initialized) c->deinit();
+	diatom_options_forget(c);
+	dlclose(c->handle);
+	memset(c, 0, sizeof *c);
+	c->path = path;
+	diatom_port_gl_close();
+}
+
+bool diatom_core_gl_begin(diatom_core *c, unsigned max_w, unsigned max_h)
+{
+	if (!c->hw_on) return true;
+	if (!diatom_port_gl_target((int)max_w, (int)max_h)) return false;
+	c->hw.context_reset();
+	return true;
+}
+
 bool diatom_core_start(diatom_core *c, const char *rom_path)
 {
 	struct retro_system_info si;
@@ -414,6 +442,7 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 
 	if (!ok) {
 		stage_clear();
+		if (c->hw_on) gl_unmap(c);
 		fprintf(stderr, "diatom: core refused %s\n", rom_path);
 		return false;
 	}
@@ -432,13 +461,16 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 }
 
 /* Stops the GAME, not the core. The core stays initialized and stays mapped -
- * that is the whole of keeping cores resident. */
+ * that is the whole of keeping cores resident. Except one that draws with GL
+ * (gl_unmap). */
 void diatom_core_stop(diatom_core *c)
 {
 	if (c->game_loaded) {
 		diatom_disc_close(c);
+		if (c->hw_on && c->hw.context_destroy) c->hw.context_destroy();
 		c->unload_game();
 		c->game_loaded = false;
+		if (c->hw_on) gl_unmap(c);
 	}
 	stage_clear();
 }

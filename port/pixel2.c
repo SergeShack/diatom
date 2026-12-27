@@ -1487,6 +1487,19 @@ void diatom_port_input_poll(void)
 uint32_t diatom_port_input_state(int player) { return player ? 0 : g_buttons; }
 void diatom_port_input_player2(bool on) { (void)on; }
 void diatom_port_input_genesis(bool on) { (void)on; }
+void diatom_port_input_n64(bool on) { (void)on; }
+
+/* No GL for a core to draw with here */
+bool diatom_port_gl_open(int major, int minor) { (void)major; (void)minor; return false; }
+bool diatom_port_gl_target(int max_w, int max_h) { (void)max_w; (void)max_h; return false; }
+unsigned diatom_port_gl_framebuffer(void) { return 0; }
+diatom_gl_proc diatom_port_gl_proc(const char *name) { (void)name; return NULL; }
+void diatom_port_gl_present(int w, int h, diatom_rect dst, diatom_filter filter)
+{
+	(void)w; (void)h; (void)dst; (void)filter;
+}
+bool diatom_port_gl_read(int w, int h, uint32_t *out) { (void)w; (void)h; (void)out; return false; }
+void diatom_port_gl_close(void) { }
 
 /* Digital only here */
 bool diatom_port_input_sticks(int player, int16_t axes[4])

@@ -101,6 +101,26 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
                          diatom_pixfmt fmt, diatom_rect dst,
                          diatom_filter filter);
 
+/* Drawing on the GPU, for a program that brings GL ES of its own.
+ *
+ * open makes a context and leaves it current on the calling thread, which is
+ * then the only one that may call the rest. target makes what is drawn into:
+ * the one framebuffer, whose name stays the same until close, with depth and
+ * stencil. present is diatom_port_present for what is in it, `w` by `h` from
+ * its bottom left corner, GL's way up. read gives the same as XRGB8888, top row
+ * first, w * 4 bytes a row. close may be called with nothing open.
+ *
+ * A port with no GL to give answers false to open, and nothing else is called. */
+typedef void (*diatom_gl_proc)(void);
+
+bool           diatom_port_gl_open(int major, int minor);
+bool           diatom_port_gl_target(int max_w, int max_h);
+unsigned       diatom_port_gl_framebuffer(void);
+diatom_gl_proc diatom_port_gl_proc(const char *name);
+void           diatom_port_gl_present(int w, int h, diatom_rect dst, diatom_filter filter);
+bool           diatom_port_gl_read(int w, int h, uint32_t *out);
+void           diatom_port_gl_close(void);
+
 /* An image composited over the presented frame for a while, in SCREEN space -
  * the same job the port already does for its own level bar, which is why it
  * lives here rather than in the host: the OSD is drawn after scaling, and a
@@ -261,6 +281,12 @@ void     diatom_port_input_player2(bool on);
  * the Genesis pad's six face buttons, the RG ARC-D, then has each of them be
  * the one it is labelled as. Any other port has nothing to do. */
 void     diatom_port_input_genesis(bool on);
+
+/* Whether the game is for a Nintendo 64 pad, whose stick is not an extra: told
+ * as each game starts. A device with no stick of its own then has its d-pad be
+ * the left one, and be the d-pad while SELECT is held; the RG ARC-D's six face
+ * buttons are laid out for it as well. Any other port has nothing to do. */
+void     diatom_port_input_n64(bool on);
 
 /* The sticks, for a core with a pad that has them: left x and y, right x and
  * y, -32768 to 32767, right and down positive, all 0 at rest. False when there

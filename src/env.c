@@ -193,8 +193,58 @@ static void core_log(enum retro_log_level level, const char *fmt, ...)
 	diatom_port_log(l, buf);
 }
 
+/* RetroArch's own commands, which others are free to know. One matters: a core
+ * that runs its game on a thread asks for a way to let go whatever that thread
+ * may be waiting for in the frontend, and calls it without looking whether it
+ * got one. Nothing here ever makes a core wait. */
+#define PRIVATE_BLOCK 0x800000
+#define PRIVATE_CLEAR_THREAD_WAITS 3
+
+static bool no_waits(unsigned clear, void *data) { (void)clear; (void)data; return true; }
+
+/* ---- a core that draws with GL --------------------------------------------- */
+
+static uintptr_t cb_framebuffer(void) { return diatom_port_gl_framebuffer(); }
+
+static retro_proc_address_t cb_proc_address(const char *name)
+{
+	return diatom_port_gl_proc(name);
+}
+
+/* Asked while the game loads. GL ES only, 3 at the least: what the port gives
+ * is good for a core that wants 2 as well. */
+static bool hw_render(struct retro_hw_render_callback *hw)
+{
+	unsigned major = 3, minor = 0;
+
+	if (!hw || !g_bound || !hw->context_reset) return false;
+	switch (hw->context_type) {
+	case RETRO_HW_CONTEXT_OPENGLES2:
+	case RETRO_HW_CONTEXT_OPENGLES3:
+		break;
+	case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+		major = hw->version_major;
+		minor = hw->version_minor;
+		break;
+	default:
+		return false;
+	}
+	if (!diatom_port_gl_open((int)major, (int)minor)) return false;
+	hw->get_current_framebuffer = cb_framebuffer;
+	hw->get_proc_address = cb_proc_address;
+	g_bound->hw = *hw;
+	g_bound->hw_on = true;
+	return true;
+}
+
 static bool env_cb(unsigned cmd, void *data)
 {
+	if (cmd & PRIVATE_BLOCK) {
+		if ((cmd & 0xffff) != PRIVATE_CLEAR_THREAD_WAITS || !data) return false;
+		*(retro_environment_t *)data = no_waits;
+		return true;
+	}
+
 	switch (MASK(cmd)) {
 
 	/* ---- video ---------------------------------------------------------- */
@@ -231,6 +281,8 @@ static bool env_cb(unsigned cmd, void *data)
 		g_geometry_dirty = true;
 		return true;
 	}
+	case MASK(RETRO_ENVIRONMENT_SET_HW_RENDER):
+		return hw_render(data);
 	case MASK(RETRO_ENVIRONMENT_GET_CAN_DUPE):
 		*(bool *)data = true;
 		return true;
@@ -394,10 +446,35 @@ static bool env_cb(unsigned cmd, void *data)
 /* Defined down with the map, which is the state it exists to advance. */
 static void turbo_tick(void);
 
+/* What the players hold, for a core that draws with GL. Such a core may run its
+ * game on a thread of its own, and ask from there at any moment, while the port
+ * is this thread's: so it is read once, before each retro_run. */
+static struct {
+	uint32_t buttons[2];
+	int16_t  axes[2][4];
+} g_latch;
+
+static bool latched(void) { return g_bound && g_bound->hw_on; }
+
 static void cb_input_poll(void)
 {
+	if (latched()) return;
 	diatom_port_input_poll();
 	turbo_tick();
+}
+
+void diatom_env_input_latch(void)
+{
+	int p;
+
+	if (!latched()) return;
+	diatom_port_input_poll();
+	turbo_tick();
+	for (p = 0; p < 2; p++) {
+		g_latch.buttons[p] = diatom_port_input_state(p);
+		if (!g_sticks_on[p] || !diatom_port_input_sticks(p, g_latch.axes[p]))
+			memset(g_latch.axes[p], 0, sizeof g_latch.axes[p]);
+	}
 }
 
 /* Canonical button names. The protocol speaks these, never retropad numbers,
@@ -693,14 +770,16 @@ static int16_t cb_input_state(unsigned port, unsigned device,
 	if (device == RETRO_DEVICE_ANALOG && g_sticks_on[port]) {
 		int16_t axes[4];
 
-		if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y ||
-		    !diatom_port_input_sticks((int)port, axes))
+		if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y)
 			return 0;
+		if (latched()) return g_latch.axes[port][index * 2 + id];
+		if (!diatom_port_input_sticks((int)port, axes)) return 0;
 		return axes[index * 2 + id];
 	}
 	if (device != RETRO_DEVICE_JOYPAD) return 0;
 
-	state = diatom_port_input_state((int)port) & ~g_suppress[port];
+	state = (latched() ? g_latch.buttons[port] : diatom_port_input_state((int)port)) &
+	        ~g_suppress[port];
 
 	/* OR, not first-match. Under an identity map no two canonical buttons
 	 * share a target so returning the first was always correct; remapping
@@ -820,13 +899,23 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps)
 
 /* ---- the pad ---------------------------------------------------------------- */
 
+static bool g_sticks_plain;
+
+void diatom_env_sticks_plain(bool on) { g_sticks_plain = on; }
+
+/* The pad for a player with sticks the core reads, or without */
+static int pad_for(const diatom_core *c, bool sticks)
+{
+	return sticks && c->stick_pad ? (int)c->stick_pad : RETRO_DEVICE_JOYPAD;
+}
+
 void diatom_env_pad_set(diatom_core *c)
 {
 	int16_t axes[4];
 
-	g_sticks_on[0] = c->stick_pad && diatom_port_input_sticks(0, axes);
+	g_sticks_on[0] = (c->stick_pad || g_sticks_plain) && diatom_port_input_sticks(0, axes);
 	diatom_port_input_sticks_use(0, g_sticks_on[0]);
-	c->set_controller_port_device(0, g_sticks_on[0] ? c->stick_pad : RETRO_DEVICE_JOYPAD);
+	c->set_controller_port_device(0, (unsigned)pad_for(c, g_sticks_on[0]));
 
 	/* A pad given to port 2 for an earlier game is still in it: the core
 	 * stays loaded between games. Taken back to the plain one, and otherwise
@@ -854,16 +943,16 @@ bool diatom_env_player2_get(void) { return g_two; }
 void diatom_env_player2_tick(diatom_core *c)
 {
 	int16_t axes[4];
-	int want = RETRO_DEVICE_JOYPAD;
+	int want;
 
 	if (!g_two && g_pad2 < 0) return;
-	g_sticks_on[1] = g_two && c->stick_pad &&
+	g_sticks_on[1] = g_two && (c->stick_pad || g_sticks_plain) &&
 	                 (g_sticks_on[1] || diatom_port_input_sticks(1, axes));
-	if (g_sticks_on[1]) want = (int)c->stick_pad;
+	want = pad_for(c, g_sticks_on[1]);
+	diatom_port_input_sticks_use(1, g_sticks_on[1]);
 	if (want == g_pad2) return;
 	g_pad2 = want;
 	c->pad2 = true;
-	diatom_port_input_sticks_use(1, g_sticks_on[1]);
 	c->set_controller_port_device(1, (unsigned)want);
 }
 

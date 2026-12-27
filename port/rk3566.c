@@ -52,6 +52,7 @@
 
 #include "diatom_port.h"
 #include "hdmi_out.h"
+#include "hw_gl.h"
 #include "ladder.h"
 #include "port_clock.h"
 #include "port_cpufreq.h"
@@ -106,8 +107,9 @@ static bool g_turned;
  * the last one drawn (kept for a capture), inflight is being drawn now,
  * pending is published and waiting. present() writes into whichever holds no
  * role and steals pending when all three are taken. Latest wins. */
-#define MAILBOX_FRAMES 3
+#define MAILBOX_FRAMES HW_GL_FRAMES
 typedef struct {
+	bool          gl;       /* in texture g_gl.out[] of the same number, not in pixels */
 	uint8_t      *pixels;
 	size_t        cap;
 	int           w, h;
@@ -135,6 +137,10 @@ static bool             g_presented;        /* anything presented since the last
 static int              g_thread_ready;     /* 0 waiting, 1 ok, -1 failed */
 
 static bool g_present_debug;
+
+/* The game's own GL, where it draws with one: the main thread's, sharing with
+ * the thread's context. Its frames go through the same mailbox. */
+static struct hw_gl     g_gl;
 
 /* GL objects, all owned by the thread. */
 static GLuint g_prog_plain, g_prog_sharp, g_prog_solid;
@@ -260,6 +266,9 @@ static bool     g_sticks_used[2];   /* the core reads a player's: not the d-pad 
 static bool     g_input_debug;
 static bool     g_has_cz;           /* six face buttons: the RG ARC-D's */
 static bool     g_genesis;          /* and the game is for a pad with the same six */
+static bool     g_n64;              /* the game is a Nintendo 64 one */
+static uint8_t  g_n64_c;            /* the C buttons held: N64_C_* */
+enum { N64_C_UP = 1, N64_C_DOWN = 2, N64_C_LEFT = 4, N64_C_RIGHT = 8 };
 
 /* Kernel code -> Diatom button.
  *
@@ -294,7 +303,41 @@ static int own_btn(size_t k)
 		case BTN_WEST:  return DIATOM_BTN_X;     /* Y */
 		case BTN_Z:     return DIATOM_BTN_R1;
 		}
+	/* A Nintendo 64 pad has A and B, which its core has on B and Y, four C
+	 * buttons, which are the other four here (n64_c), and Z, on either of the
+	 * triggers: the core's own use for R2 is for pads with too few buttons. */
+	if (g_n64 && g_has_cz)
+		switch (keymap[k].code) {
+		case BTN_EAST:  return DIATOM_BTN_B;     /* A */
+		case BTN_SOUTH: return DIATOM_BTN_Y;     /* B */
+		case BTN_TR2:   return DIATOM_BTN_L2;
+		case BTN_C: case BTN_NORTH: case BTN_WEST: case BTN_Z: return -1;
+		}
 	return keymap[k].btn;
+}
+
+/* The C button a key of the RG ARC-D is in a Nintendo 64 game, or 0: X, Y and Z
+ * above are left, up and right, and C is down. */
+static uint8_t n64_c(size_t k)
+{
+	if (!g_n64 || !g_has_cz) return 0;
+	switch (keymap[k].code) {
+	case BTN_NORTH: return N64_C_LEFT;           /* X */
+	case BTN_WEST:  return N64_C_UP;             /* Y */
+	case BTN_Z:     return N64_C_RIGHT;
+	case BTN_C:     return N64_C_DOWN;
+	}
+	return 0;
+}
+
+/* A key of the device's own went down or up */
+static void own_key(size_t k, bool down)
+{
+	int b = own_btn(k);
+	uint8_t c = n64_c(k);
+
+	if (b >= 0) g_buttons = down ? g_buttons | DIATOM_BIT(b) : g_buttons & ~DIATOM_BIT(b);
+	g_n64_c = down ? g_n64_c | c : g_n64_c & (uint8_t)~c;
 }
 
 /* The device's own sticks, left then right. What their readings mean is
@@ -814,9 +857,25 @@ static void matrix_load(void)
 	port_logf(DIATOM_LOG_INFO, "rk3566: color matrix from %s", MATRIX_PATH);
 }
 
+/* The texture frame `i` is in, uploaded if it came as pixels. One the game drew
+ * is there already; the GPU is told to finish it first. */
+static GLuint frame_texture(int i)
+{
+	if (g_frames[i].gl) {
+		glWaitSync(g_gl.fence[i], 0, GL_TIMEOUT_IGNORED);
+		return g_gl.out[i];
+	}
+	upload_frame(&g_frames[i]);
+	return g_frame_tex;
+}
+
+/* How large that texture is: a game's own holds its largest frame */
+static float frame_w(int i) { return (float)(g_frames[i].gl ? g_gl.w : g_frames[i].w); }
+static float frame_h(int i) { return (float)(g_frames[i].gl ? g_gl.h : g_frames[i].h); }
+
 /* Draw one frame and whatever is over it, onto the current target. `zoom` is
  * how much larger than the surface the target's viewport is. */
-static void draw_scene(const mailbox_frame *f, bool overlay_live, bool osd_live,
+static void draw_scene(const mailbox_frame *f, GLuint tex, float tex_w, float tex_h, bool overlay_live, bool osd_live,
                        int osd_kind, int osd_level, int osd_max, bool lowbat,
                        bool turned, float zoom)
 {
@@ -829,12 +888,12 @@ static void draw_scene(const mailbox_frame *f, bool overlay_live, bool osd_live,
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	glBindTexture(GL_TEXTURE_2D, g_frame_tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 	glUseProgram(prog);
 	glUniform1i(glGetUniformLocation(prog, "u_tex"), 0);
-	glUniform2f(glGetUniformLocation(prog, "u_size"), (float)f->w, (float)f->h);
+	glUniform2f(glGetUniformLocation(prog, "u_size"), tex_w, tex_h);
 	glUniformMatrix3fv(glGetUniformLocation(prog, "u_matrix"), 1, GL_TRUE, g_matrix);
 	glUniform1i(glGetUniformLocation(prog, "u_panel"), g_matrix_on);
 	if (prog == g_prog_sharp)
@@ -1208,8 +1267,7 @@ static bool capture_front(int front, const char *path)
 	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
 	glViewport(0, 0, g_surface_w, g_surface_h);
 
-	upload_frame(&g_frames[front]);
-	draw_scene(&g_frames[front], false, false, 0, 0, 0, false, false, 1.0f);
+	draw_scene(&g_frames[front], frame_texture(front), frame_w(front), frame_h(front), false, false, 0, 0, 0, false, false, 1.0f);
 	glReadPixels(0, 0, g_surface_w, g_surface_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1308,8 +1366,8 @@ static void *present_thread(void *arg)
 
 		if (g_present_debug) t0 = diatom_port_now_us();
 		target_begin();
-		upload_frame(&g_frames[frame]);
-		draw_scene(&g_frames[frame], ov_live, osd_live, osd_kind, osd_level,
+		draw_scene(&g_frames[frame], frame_texture(frame), frame_w(frame),
+		           frame_h(frame), ov_live, osd_live, osd_kind, osd_level,
 		           osd_max, lowbat, g_turned && !g_hdmi.up,
 		           g_hdmi.up ? (float)g_hdmi.h / (float)g_surface_h : 1.0f);
 		eglSwapBuffers(g_egl_display, eglGetCurrentSurface(EGL_DRAW));
@@ -1348,6 +1406,53 @@ static void drain(void)
 
 /* ==================== the port interface ==================================== */
 
+/* A frame of the mailbox to fill: whichever holds no role, or else the pending
+ * one, taken back. */
+static int mailbox_take(void)
+{
+	int i;
+
+	pthread_mutex_lock(&g_mx);
+	for (i = 0; i < MAILBOX_FRAMES; i++)
+		if (i != g_front && i != g_inflight && i != g_pending) break;
+	if (i == MAILBOX_FRAMES) {
+		i = g_pending;
+		g_pending = -1;
+	}
+	pthread_mutex_unlock(&g_mx);
+	return i;
+}
+
+static void mailbox_put(int i)
+{
+	pthread_mutex_lock(&g_mx);
+	g_presented = true;
+	g_pending = i;
+	pthread_cond_signal(&g_cv);
+	pthread_mutex_unlock(&g_mx);
+}
+
+/* What the port was handed, once per change, as brick.c logs it. Against the
+ * last frame logged, not the slot's old contents: the slots rotate. */
+static void say_frame(int w, int h, size_t pitch, const char *fmt, diatom_rect dst,
+                      diatom_filter filter)
+{
+	static int lw = -1, lh = -1;
+	static size_t lpitch;
+	static diatom_rect ldst;
+	static diatom_filter lfilter;
+
+	if (w == lw && h == lh && pitch == lpitch && filter == lfilter &&
+	    memcmp(&dst, &ldst, sizeof dst) == 0) return;
+	lw = w; lh = h; lpitch = pitch; ldst = dst; lfilter = filter;
+	port_logf(DIATOM_LOG_INFO,
+	          "present: src %dx%d pitch %zu fmt %s -> dst %dx%d at %d,%d "
+	          "(surface %dx%d) %s",
+	          w, h, pitch, fmt, dst.w, dst.h, dst.x, dst.y,
+	          g_surface_w, g_surface_h,
+	          filter == DIATOM_FILTER_SHARP ? "sharp" : "nearest");
+}
+
 void diatom_port_present(const void *src, int w, int h, size_t pitch,
                          diatom_pixfmt fmt, diatom_rect dst, diatom_filter filter)
 {
@@ -1358,15 +1463,7 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 	/* Dupe frame: the panel already shows it. */
 	if (!src || w <= 0 || h <= 0 || !g_thread_running) return;
 
-	pthread_mutex_lock(&g_mx);
-	for (i = 0; i < MAILBOX_FRAMES; i++)
-		if (i != g_front && i != g_inflight && i != g_pending) break;
-	if (i == MAILBOX_FRAMES) {
-		i = g_pending;
-		g_pending = -1;
-	}
-	pthread_mutex_unlock(&g_mx);
-
+	i = mailbox_take();
 	f = &g_frames[i];
 	need = pitch * (size_t)h;
 	if (need > f->cap) {
@@ -1380,38 +1477,72 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 		f->pixels = p;
 		f->cap = need;
 	}
-	/* What the port was handed, once per change, as brick.c logs it. Against
-	 * the last frame logged, not the slot's old contents: the slots rotate. */
-	{
-		static int lw = -1, lh = -1;
-		static size_t lpitch;
-		static diatom_rect ldst;
-		static diatom_filter lfilter;
-
-		if (w != lw || h != lh || pitch != lpitch || filter != lfilter ||
-		    memcmp(&dst, &ldst, sizeof dst) != 0) {
-			lw = w; lh = h; lpitch = pitch; ldst = dst; lfilter = filter;
-			port_logf(DIATOM_LOG_INFO,
-			          "present: src %dx%d pitch %zu fmt %d -> dst %dx%d at %d,%d "
-			          "(surface %dx%d) %s",
-			          w, h, pitch, (int)fmt, dst.w, dst.h, dst.x, dst.y,
-			          g_surface_w, g_surface_h,
-			          filter == DIATOM_FILTER_SHARP ? "sharp" : "nearest");
-		}
-	}
+	say_frame(w, h, pitch, fmt == DIATOM_PIX_RGB565 ? "0" : "1", dst, filter);
 	memcpy(f->pixels, src, need);
+	f->gl = false;
 	f->w = w;
 	f->h = h;
 	f->pitch = pitch;
 	f->fmt = fmt;
 	f->dst = dst;
 	f->filter = filter;
+	mailbox_put(i);
+}
 
+/* ---------- GL for a core that draws with it -------------------------------- */
+
+bool diatom_port_gl_open(int major, int minor)
+{
+	if (g_gl.up) diatom_port_gl_close();
+	if (!g_thread_running) return false;
+	if (!hw_gl_open(&g_gl, g_egl_display, g_egl_config, g_egl_context, major, minor)) {
+		port_logf(DIATOM_LOG_ERROR, "rk3566: no GLES %d.%d for the core: 0x%x",
+		          major, minor, (unsigned)eglGetError());
+		return false;
+	}
+	port_logf(DIATOM_LOG_INFO, "rk3566: GL for the core: %s, %s",
+	          (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+	return true;
+}
+
+bool diatom_port_gl_target(int max_w, int max_h) { return hw_gl_target(&g_gl, max_w, max_h); }
+
+unsigned diatom_port_gl_framebuffer(void) { return g_gl.fbo; }
+
+diatom_gl_proc diatom_port_gl_proc(const char *name)
+{
+	return (diatom_gl_proc)eglGetProcAddress(name);
+}
+
+void diatom_port_gl_present(int w, int h, diatom_rect dst, diatom_filter filter)
+{
+	mailbox_frame *f;
+	int i;
+
+	if (!g_gl.fbo || w <= 0 || h <= 0 || w > g_gl.w || h > g_gl.h ||
+	    !g_thread_running) return;
+	i = mailbox_take();
+	f = &g_frames[i];
+	hw_gl_take(&g_gl, i, w, h);
+	say_frame(w, h, 0, "GL", dst, filter);
+	f->gl = true;
+	f->w = w;
+	f->h = h;
+	f->dst = dst;
+	f->filter = filter;
+	mailbox_put(i);
+}
+
+bool diatom_port_gl_read(int w, int h, uint32_t *out) { return hw_gl_read(&g_gl, w, h, out); }
+
+void diatom_port_gl_close(void)
+{
+	if (!g_gl.up) return;
+	drain();
 	pthread_mutex_lock(&g_mx);
-	g_presented = true;
-	g_pending = i;
-	pthread_cond_signal(&g_cv);
+	if (g_front >= 0 && g_frames[g_front].gl) g_front = -1;
 	pthread_mutex_unlock(&g_mx);
+	hw_gl_close(&g_gl);
 }
 
 void diatom_port_overlay(const uint8_t *bgra, int w, int h, unsigned ms)
@@ -1582,13 +1713,14 @@ static void pad_resync(void)
 	size_t i, k;
 
 	g_buttons = 0;
+	g_n64_c = 0;
 	for (i = 0; i < 2; i++) {
 		if (fds[i] < 0) continue;
 		memset(keys, 0, sizeof keys);
 		if (ioctl(fds[i], EVIOCGKEY(sizeof keys), keys) < 0) continue;
 		for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++)
 			if (BIT_IS_SET(keys, keymap[k].code))
-				g_buttons |= DIATOM_BIT(own_btn(k));
+				own_key(k, true);
 	}
 	stick_resync();
 }
@@ -1638,8 +1770,7 @@ static void poll_buttons(int fd)
 				port_logf(DIATOM_LOG_DEBUG, "key %d -> %d", ev[i].code, ev[i].value);
 			for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++) {
 				if (keymap[k].code != ev[i].code) continue;
-				if (ev[i].value) g_buttons |=  DIATOM_BIT(own_btn(k));
-				else             g_buttons &= ~DIATOM_BIT(own_btn(k));
+				own_key(k, ev[i].value != 0);
 			}
 		}
 	}
@@ -1930,10 +2061,37 @@ void diatom_port_input_poll(void)
 	}
 }
 
+#define DPAD_BITS (DIATOM_BIT(DIATOM_BTN_UP) | DIATOM_BIT(DIATOM_BTN_DOWN) | \
+                   DIATOM_BIT(DIATOM_BTN_LEFT) | DIATOM_BIT(DIATOM_BTN_RIGHT))
+
+/* Whether the device's own d-pad stands in for the stick it hasn't got */
+static bool dpad_is_stick(void)
+{
+	return g_n64 && g_stick_fd < 0 && !(g_buttons & DIATOM_BIT(DIATOM_BTN_SELECT));
+}
+
+/* The device's own keys as a Nintendo 64 pad's stick and C buttons. All the way
+ * out, and on a diagonal too: a stick's reach is a circle, not a square. */
+static bool n64_sticks(int16_t axes[4])
+{
+	int x = 0, y = 0;
+
+	if (!g_n64 || g_stick_fd >= 0) return false;
+	if (dpad_is_stick()) {
+		x = !!(g_buttons & DIATOM_BIT(DIATOM_BTN_RIGHT)) - !!(g_buttons & DIATOM_BIT(DIATOM_BTN_LEFT));
+		y = !!(g_buttons & DIATOM_BIT(DIATOM_BTN_DOWN)) - !!(g_buttons & DIATOM_BIT(DIATOM_BTN_UP));
+	}
+	axes[0] = (int16_t)(x * (y ? 23170 : 32767));
+	axes[1] = (int16_t)(y * (x ? 23170 : 32767));
+	axes[2] = (int16_t)((!!(g_n64_c & N64_C_RIGHT) - !!(g_n64_c & N64_C_LEFT)) * 32767);
+	axes[3] = (int16_t)((!!(g_n64_c & N64_C_DOWN) - !!(g_n64_c & N64_C_UP)) * 32767);
+	return true;
+}
+
 uint32_t diatom_port_input_state(int player)
 {
 	if (player) return ext_state(1);
-	return g_buttons | (g_sticks_used[0] ? 0 : g_stick) | ext_state(0);
+	return (dpad_is_stick() ? g_buttons & ~DPAD_BITS : g_buttons) | (g_sticks_used[0] ? 0 : g_stick) | ext_state(0);
 }
 
 /* ---------- the sticks, for a core that reads them -------------------------- */
@@ -1984,7 +2142,7 @@ bool diatom_port_input_sticks(int player, int16_t axes[4])
 		int16_t a[4] = { 0 };
 
 		if ((i >= 0 && g_ext[i].second) != (player == 1)) continue;
-		if (!(i < 0 ? sticks_read(g_stick_fd, g_cal, a)
+		if (!(i < 0 ? n64_sticks(a) || sticks_read(g_stick_fd, g_cal, a)
 		            : sticks_read(g_ext[i].fd, NULL, a))) continue;
 		any = true;
 		for (s = 0; s < 4; s += 2)
@@ -2008,6 +2166,13 @@ void diatom_port_input_genesis(bool on)
 {
 	if (on == g_genesis) return;
 	g_genesis = on;
+	pad_resync();
+}
+
+void diatom_port_input_n64(bool on)
+{
+	if (on == g_n64) return;
+	g_n64 = on;
 	pad_resync();
 }
 

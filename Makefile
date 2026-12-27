@@ -75,6 +75,12 @@ ifeq ($(PORT),desktop)
   # build on 2026-10-01 without it.
   ifeq ($(shell uname -s),Linux)
     LDFLAGS += -ldl -lpthread -lm
+    # GL for a core that draws with it, where the machine has EGL
+    PKG_CONFIG ?= pkg-config
+    ifeq ($(shell $(PKG_CONFIG) --exists egl glesv2 && echo yes),yes)
+      CFLAGS  += -DDESKTOP_GL $(shell $(PKG_CONFIG) --cflags egl glesv2)
+      LDFLAGS += $(shell $(PKG_CONFIG) --libs egl glesv2)
+    endif
   endif
 endif
 

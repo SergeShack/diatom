@@ -13,6 +13,7 @@
 #include <SDL.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "diatom_port.h"
@@ -318,6 +319,108 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 	SDL_RenderPresent(g_renderer);
 }
 
+/* ---------- GL for a core that draws with it -------------------------------- */
+
+/* On Linux with EGL. The frame goes to the window through memory, which is
+ * slow and doesn't matter here: this is where such a core is tried out. SDL's
+ * own renderer must not be a GL one then, as the core's context is the one
+ * that stays current. */
+#ifdef DESKTOP_GL
+#include "hw_gl.h"
+
+static struct hw_gl g_gl;
+static uint32_t    *g_gl_pixels;
+
+static bool renderer_in_software(void)
+{
+	SDL_RendererInfo info;
+
+	if (SDL_GetRendererInfo(g_renderer, &info) == 0 &&
+	    (info.flags & SDL_RENDERER_SOFTWARE)) return true;
+	if (g_texture) SDL_DestroyTexture(g_texture);
+	if (g_ov_tex) SDL_DestroyTexture(g_ov_tex);
+	g_texture = g_ov_tex = NULL;
+	g_ov = NULL;
+	SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");   /* that would be GL too */
+	SDL_DestroyRenderer(g_renderer);
+	g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+	return g_renderer != NULL;
+}
+
+bool diatom_port_gl_open(int major, int minor)
+{
+	static const EGLint attribs[] = {
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE
+	};
+	PFNEGLGETPLATFORMDISPLAYEXTPROC get =
+		(PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+	EGLDisplay dpy;
+	EGLConfig config;
+	EGLint n = 0;
+
+	if (g_gl.up) diatom_port_gl_close();
+	if (!get || !renderer_in_software()) return false;
+	dpy = get(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+	return dpy != EGL_NO_DISPLAY && eglInitialize(dpy, NULL, NULL) &&
+	       eglChooseConfig(dpy, attribs, &config, 1, &n) && n &&
+	       hw_gl_open(&g_gl, dpy, config, EGL_NO_CONTEXT, major, minor);
+}
+
+bool diatom_port_gl_target(int max_w, int max_h)
+{
+	free(g_gl_pixels);
+	g_gl_pixels = malloc((size_t)max_w * (size_t)max_h * 4);
+	return g_gl_pixels && hw_gl_target(&g_gl, max_w, max_h);
+}
+
+unsigned diatom_port_gl_framebuffer(void) { return g_gl.fbo; }
+
+diatom_gl_proc diatom_port_gl_proc(const char *name)
+{
+	return (diatom_gl_proc)eglGetProcAddress(name);
+}
+
+/* By way of the texture and back, as the device does */
+void diatom_port_gl_present(int w, int h, diatom_rect dst, diatom_filter filter)
+{
+	int y;
+
+	if (!g_gl.fbo || w <= 0 || h <= 0 || w > g_gl.w || h > g_gl.h) return;
+	hw_gl_take(&g_gl, 0, w, h);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, g_gl.out_fbo[0]);
+	for (y = 0; y < h; y++)
+		glReadPixels(0, y, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, g_gl_pixels + (size_t)y * (size_t)w);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	for (y = 0; y < w * h; y++) {
+		uint32_t p = g_gl_pixels[y];
+
+		g_gl_pixels[y] = (p & 0xff00) | (p & 0xff) << 16 | (p >> 16 & 0xff);
+	}
+	diatom_port_present(g_gl_pixels, w, h, (size_t)w * 4, DIATOM_PIX_XRGB8888, dst, filter);
+}
+
+bool diatom_port_gl_read(int w, int h, uint32_t *out) { return hw_gl_read(&g_gl, w, h, out); }
+
+void diatom_port_gl_close(void)
+{
+	hw_gl_close(&g_gl);
+	free(g_gl_pixels);
+	g_gl_pixels = NULL;
+}
+#else
+/* No GL for a core to draw with here */
+bool diatom_port_gl_open(int major, int minor) { (void)major; (void)minor; return false; }
+bool diatom_port_gl_target(int max_w, int max_h) { (void)max_w; (void)max_h; return false; }
+unsigned diatom_port_gl_framebuffer(void) { return 0; }
+diatom_gl_proc diatom_port_gl_proc(const char *name) { (void)name; return NULL; }
+void diatom_port_gl_present(int w, int h, diatom_rect dst, diatom_filter filter)
+{
+	(void)w; (void)h; (void)dst; (void)filter;
+}
+bool diatom_port_gl_read(int w, int h, uint32_t *out) { (void)w; (void)h; (void)out; return false; }
+void diatom_port_gl_close(void) { }
+#endif
+
 size_t diatom_port_audio_write(const int16_t *frames, size_t n)
 {
 	size_t queued, room;
@@ -407,6 +510,7 @@ void diatom_port_input_poll(void)
 uint32_t diatom_port_input_state(int player) { return player ? 0 : g_buttons; }
 void diatom_port_input_player2(bool on) { (void)on; }
 void diatom_port_input_genesis(bool on) { (void)on; }
+void diatom_port_input_n64(bool on) { (void)on; }
 
 /* Digital only here */
 bool diatom_port_input_sticks(int player, int16_t axes[4])

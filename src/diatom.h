@@ -48,6 +48,10 @@ typedef struct {
 	/* The pad it has with two sticks, a DualShock, or 0. Said once too. */
 	unsigned      stick_pad;
 	bool          pad2;      /* port 2 has been given a pad, by us */
+	/* It draws with GL, and what it said about that. For one game: see
+	 * diatom_core_stop. */
+	bool          hw_on;
+	struct retro_hw_render_callback hw;
 
 	void   (*set_environment)(retro_environment_t);
 	void   (*set_video_refresh)(retro_video_refresh_t);
@@ -86,6 +90,9 @@ bool diatom_zip_load(const char *path, void **out, size_t *out_len,
 bool diatom_core_open(diatom_core *c, const char *path);
 bool diatom_core_start(diatom_core *c, const char *rom_path);
 void diatom_core_stop(diatom_core *c);
+/* Gives a core that draws with GL its framebuffer and tells it to begin: after
+ * its battery save is in, before its first frame. True for any other core. */
+bool diatom_core_gl_begin(diatom_core *c, unsigned max_w, unsigned max_h);
 
 /* Open once and keep. Returns the same core for the same path, so a repeat
  * launch skips dlopen and retro_init. Never unloaded. Locked, so the premap's
@@ -112,6 +119,12 @@ void diatom_env_pixfmt_settle(diatom_core *c);
  * and the player does too, and the plain joypad otherwise. After the game
  * loads. */
 void diatom_env_pad_set(diatom_core *c);
+/* The core reads the sticks from its ordinary pad, as a Nintendo 64's does.
+ * Before diatom_env_pad_set. */
+void diatom_env_sticks_plain(bool on);
+/* Before each retro_run of a core that may run its game on a thread of its own:
+ * what the players hold is read here, and that is what it gets. */
+void diatom_env_input_latch(void);
 /* Whether there is a second player, on a gamepad. Held across games. */
 void diatom_env_player2(bool on);
 bool diatom_env_player2_get(void);
@@ -158,6 +171,7 @@ bool diatom_env_frame_skippable(void);
  * values should be. Diatom has no opinion about whether a Genesis should be PAL
  * and no way to ask, having no UI. */
 void        diatom_options_bind(const void *owner);
+void        diatom_options_forget(const void *owner);   /* the core is unmapped */
 void        diatom_options_define_v2(const struct retro_core_options_v2 *v2);
 void        diatom_options_define_vars(const struct retro_variable *vars);
 const char *diatom_options_get(const char *key);

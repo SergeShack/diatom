@@ -13,8 +13,8 @@
  *
  * String lifetime: `key` and the values are copied, because a core may build
  * them dynamically. `desc` and the value list are BORROWED, which is safe only
- * because Diatom never calls dlclose - the core's static data outlives every
- * game. If cores were ever unloaded, these would dangle.
+ * while the core stays mapped. The one kind that is unmapped, a core that draws
+ * with GL, has its table forgotten first (diatom_options_forget).
  *
  * Per-core tables, because a resident process runs many cores and a core asking
  * for "gambatte_gb_colorization" must not be answered from PicoDrive's table.
@@ -77,6 +77,17 @@ void diatom_options_bind(const void *owner)
 		}
 	log_(DIATOM_LOG_WARN, "options: no free table; options disabled for this core");
 	g_active = NULL;
+}
+
+void diatom_options_forget(const void *owner)
+{
+	int i;
+
+	for (i = 0; i < MAX_TABLES; i++) {
+		if (g_tables[i].owner != owner) continue;
+		if (g_active == &g_tables[i]) g_active = NULL;
+		memset(&g_tables[i], 0, sizeof g_tables[i]);
+	}
 }
 
 static diatom_option *find(const char *key)

@@ -31,6 +31,14 @@ void   diatom_disc_begin(void) {}
 void   diatom_disc_take(diatom_core *c) { (void)c; }
 void   diatom_disc_close(diatom_core *c) { (void)c; }
 
+/* GL, for a core that draws with it: which of it was asked for */
+static int  g_forgotten, g_gl_closed;
+static diatom_core *g_gl_core;      /* as SET_HW_RENDER leaves it, while the game loads */
+
+void diatom_options_forget(const void *owner) { (void)owner; g_forgotten++; }
+bool diatom_port_gl_target(int w, int h) { return w == 640 && h == 480; }
+void diatom_port_gl_close(void) { g_gl_closed++; }
+
 /* The zip reader: every game is a zip, holding whatever the test says */
 static const char *g_inner;
 
@@ -51,7 +59,11 @@ static char g_handed[1400];
 static bool g_readable;
 static bool g_refuses;
 
-static void core_init(void) {}
+static int  g_inits, g_deinits, g_resets, g_destroys;
+static void core_init(void) { g_inits++; }
+static void core_deinit(void) { g_deinits++; }
+static void gl_reset(void) { g_resets++; }
+static void gl_destroy(void) { g_destroys++; }
 static void core_unload(void) {}
 
 static void core_info(struct retro_system_info *si)
@@ -68,6 +80,11 @@ static bool core_load(const struct retro_game_info *gi)
 	f = gi->path ? fopen(gi->path, "rb") : NULL;
 	g_readable = f && fread(buf, 1, 8, f) == 8 && !memcmp(buf, "the game", 8);
 	if (f) fclose(f);
+	if (g_gl_core) {
+		g_gl_core->hw_on = true;
+		g_gl_core->hw.context_reset = gl_reset;
+		g_gl_core->hw.context_destroy = gl_destroy;
+	}
 	return !g_refuses;
 }
 
@@ -186,6 +203,24 @@ int main(void)
 	g_refuses = true;
 	expect(!diatom_core_start(&core, "/roms/Third (World).zip"), "a refused game fails");
 	expect(files_in(g_stage_dir) == 0, "nothing is left staged after a refused game");
+
+	/* A core stays as it is after a game, but one that draws with GL is
+	 * ended and unmapped, with its options and its context */
+	g_refuses = false;
+	expect(g_deinits == 0 && g_inits == 1 && core.initialized, "a core is kept between games");
+	expect(diatom_core_gl_begin(&core, 1, 1) && g_resets == 0, "one without GL gets none");
+	g_gl_core = &core;
+	core.deinit = core_deinit;
+	core.path = "a path";
+	core.handle = dlopen(NULL, RTLD_NOW);
+	expect(diatom_core_start(&core, "/roms/Fourth (World).zip"), "a GL game starts");
+	expect(!diatom_core_gl_begin(&core, 1, 1) && g_resets == 0, "not without a framebuffer");
+	expect(diatom_core_gl_begin(&core, 640, 480) && g_resets == 1, "told to begin with one");
+	diatom_core_stop(&core);
+	expect(g_destroys == 1 && g_deinits == 1 && g_forgotten == 1 && g_gl_closed == 1,
+	       "a GL core is ended after its game");
+	expect(!core.handle && !core.initialized && !core.hw_on && !strcmp(core.path, "a path"),
+	       "and nothing of it is kept but its path");
 
 	empty(g_stage_dir); rmdir(g_stage_dir);
 	empty(g_save_dir);  rmdir(g_save_dir);
