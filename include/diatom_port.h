@@ -257,6 +257,11 @@ uint32_t diatom_port_input_state(int player);
  * the first player's. A port without gamepads has nothing to do. */
 void     diatom_port_input_player2(bool on);
 
+/* Whether the game is a Genesis one, told as each game starts. A device with
+ * the Genesis pad's six face buttons, the RG ARC-D, then has each of them be
+ * the one it is labelled as. Any other port has nothing to do. */
+void     diatom_port_input_genesis(bool on);
+
 /* The sticks, for a core with a pad that has them: left x and y, right x and
  * y, -32768 to 32767, right and down positive, all 0 at rest. False when there
  * is none, which is every port but the RK3566's. */

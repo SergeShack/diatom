@@ -406,6 +406,7 @@ void diatom_port_input_poll(void)
 
 uint32_t diatom_port_input_state(int player) { return player ? 0 : g_buttons; }
 void diatom_port_input_player2(bool on) { (void)on; }
+void diatom_port_input_genesis(bool on) { (void)on; }
 
 /* Digital only here */
 bool diatom_port_input_sticks(int player, int16_t axes[4])

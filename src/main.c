@@ -42,6 +42,7 @@ typedef struct diatom_session {
 	const char   *firmware;   /* what the launcher says this content needs */
 	const char   *cheevos;    /* an achievement set to watch */
 	int           console;    /* which console's address space it is written against */
+	const char   *tag;        /* the launcher's name for the system, when it gives one */
 	long          limit;
 	int           mode;
 	diatom_filter filter;
@@ -1318,6 +1319,10 @@ static int run_session_inner(const diatom_session *sn)
 	 * that one is asked for, on a device with sticks (diatom_env_pad_set). */
 	diatom_env_pad_set(g_core);
 
+	/* By the launcher's tag: `console` comes only with achievements, and the
+	 * core is the Master System's and Game Gear's too, with other buttons. */
+	diatom_port_input_genesis(sn->tag && !strcmp(sn->tag, "MD"));
+
 	/* SRAM first: it is the game's own data and is not optional. A state, if
 	 * the launcher asked for one, is layered on top - and a state that fails
 	 * to load is not an error, it just means the game starts normally. That
@@ -2193,6 +2198,7 @@ int main(int argc, char **argv)
 			sn.preview    = m.preview[0]    ? m.preview    : NULL;
 			sn.cheevos    = m.cheevos[0]    ? m.cheevos    : NULL;
 			sn.console    = m.console;
+			sn.tag        = m.tag;
 			sn.mode   = start_mode;
 			sn.filter = start_filter;
 			run_session(&sn);   /* its own ERROR/EXIT is the report */

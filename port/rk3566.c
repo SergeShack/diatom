@@ -258,6 +258,8 @@ static uint32_t g_buttons;
 static uint32_t g_stick;            /* the left stick, as d-pad buttons */
 static bool     g_sticks_used[2];   /* the core reads a player's: not the d-pad too */
 static bool     g_input_debug;
+static bool     g_has_cz;           /* six face buttons: the RG ARC-D's */
+static bool     g_genesis;          /* and the game is for a pad with the same six */
 
 /* Kernel code -> Diatom button.
  *
@@ -277,6 +279,23 @@ static struct { int code; int btn; } keymap[] = {
 	{ BTN_C,          DIATOM_BTN_R1 },    { BTN_Z,          DIATOM_BTN_L1 },
 	{ BTN_BACK,       DIATOM_BTN_MENU },
 };
+
+/* The device's own key as a button. In a Genesis game the RG ARC-D's six are
+ * the Genesis pad's by their labels, which the core has on Y, B and A for A, B
+ * and C, and on L, X and R for X, Y and Z. L1 and R1 stay X and Z. A gamepad
+ * isn't read through this: its buttons go by position, as on the RG353VS. */
+static int own_btn(size_t k)
+{
+	if (g_genesis && g_has_cz)
+		switch (keymap[k].code) {
+		case BTN_EAST:  return DIATOM_BTN_Y;     /* A */
+		case BTN_C:     return DIATOM_BTN_A;
+		case BTN_NORTH: return DIATOM_BTN_L1;    /* X */
+		case BTN_WEST:  return DIATOM_BTN_X;     /* Y */
+		case BTN_Z:     return DIATOM_BTN_R1;
+		}
+	return keymap[k].btn;
+}
 
 /* The device's own sticks, left then right. What their readings mean is
  * stick.h's, which TortOS has a copy of; how they were calibrated is TortOS's
@@ -385,7 +404,10 @@ static void input_scan(void)
 		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
 		ioctl(fd, EVIOCGBIT(EV_SW, sizeof sw), sw);
 		ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_), abs_);
-		if (g_pad_fd < 0 && BIT_IS_SET(keys, BTN_SOUTH))          g_pad_fd = fd;
+		if (g_pad_fd < 0 && BIT_IS_SET(keys, BTN_SOUTH)) {
+			g_pad_fd = fd;
+			g_has_cz = BIT_IS_SET(keys, BTN_C) && BIT_IS_SET(keys, BTN_Z);
+		}
 		else if (g_home_fd < 0 && BIT_IS_SET(keys, BTN_BACK))           g_home_fd = fd;
 		else if (g_stick_fd < 0 && BIT_IS_SET(abs_, ABS_X) &&
 		         !BIT_IS_SET(keys, BTN_TOUCH))                          g_stick_fd = fd;
@@ -1566,7 +1588,7 @@ static void pad_resync(void)
 		if (ioctl(fds[i], EVIOCGKEY(sizeof keys), keys) < 0) continue;
 		for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++)
 			if (BIT_IS_SET(keys, keymap[k].code))
-				g_buttons |= DIATOM_BIT(keymap[k].btn);
+				g_buttons |= DIATOM_BIT(own_btn(k));
 	}
 	stick_resync();
 }
@@ -1616,8 +1638,8 @@ static void poll_buttons(int fd)
 				port_logf(DIATOM_LOG_DEBUG, "key %d -> %d", ev[i].code, ev[i].value);
 			for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++) {
 				if (keymap[k].code != ev[i].code) continue;
-				if (ev[i].value) g_buttons |=  DIATOM_BIT(keymap[k].btn);
-				else             g_buttons &= ~DIATOM_BIT(keymap[k].btn);
+				if (ev[i].value) g_buttons |=  DIATOM_BIT(own_btn(k));
+				else             g_buttons &= ~DIATOM_BIT(own_btn(k));
 			}
 		}
 	}
@@ -1980,6 +2002,13 @@ void diatom_port_input_sticks_use(int player, bool on)
 {
 	g_sticks_used[player] = on;
 	if (player == 0) sticks_settings();
+}
+
+void diatom_port_input_genesis(bool on)
+{
+	if (on == g_genesis) return;
+	g_genesis = on;
+	pad_resync();
 }
 
 void diatom_port_input_reset(void)
