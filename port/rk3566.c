@@ -65,6 +65,7 @@
  * desktop port and the system's dmix: 1,200 frames of Contra, nothing dropped,
  * the queue between 131 and 2912. */
 #define AUDIO_BUFFER_FRAMES 4096
+#define AUDIO_DEEP_FRAMES   8192    /* diatom_port_audio_deep */
 #define AUDIO_FRAME_BYTES   (2 * (int)sizeof(int16_t))
 
 /* 2 dB down for the RK817, the speaker and headphone jack. Sound near full
@@ -1668,6 +1669,14 @@ void diatom_port_audio_get(char *out, size_t cap)
 	if (out && cap) snprintf(out, cap, "%s", g_audio_dev);
 }
 
+static int g_audio_frames = AUDIO_BUFFER_FRAMES;
+
+int diatom_port_audio_deep(bool deep)
+{
+	g_audio_frames = deep ? AUDIO_DEEP_FRAMES : AUDIO_BUFFER_FRAMES;
+	return g_audio_frames;
+}
+
 size_t diatom_port_audio_write(const int16_t *frames, size_t n)
 {
 	size_t queued, room;
@@ -1681,12 +1690,11 @@ size_t diatom_port_audio_write(const int16_t *frames, size_t n)
 	}
 	if (!g_audio || !frames || !n) return 0;
 	queued = diatom_port_audio_queued();
-	room   = queued >= (size_t)AUDIO_BUFFER_FRAMES
-	       ? 0 : (size_t)AUDIO_BUFFER_FRAMES - queued;
+	room   = queued >= (size_t)g_audio_frames ? 0 : (size_t)g_audio_frames - queued;
 	if (n > room) n = room;
 	if (!n) return 0;
 	if (!g_audio_dev[0]) {
-		static int16_t down[AUDIO_BUFFER_FRAMES * 2];
+		static int16_t down[AUDIO_DEEP_FRAMES * 2];
 		size_t i;
 
 		for (i = 0; i < n * 2; i++) down[i] = (int16_t)(frames[i] * RK817_HEADROOM);

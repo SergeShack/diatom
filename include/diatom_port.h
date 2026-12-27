@@ -200,6 +200,10 @@ void diatom_port_present_stop(diatom_park park);
  * capacity reported in caps, which hid it there too. A port must never accept
  * more than caps.audio_buffer_frames; partial acceptance is how it says no. */
 size_t diatom_port_audio_write(const int16_t *frames, size_t n);
+/* A deeper buffer while `deep`, for a program whose sound comes in bursts and
+ * late now and then: it rides out a longer wait, for as much more delay. Gives
+ * the capacity now in force, in frames; a port with one depth gives that. */
+int diatom_port_audio_deep(bool deep);
 size_t diatom_port_audio_queued(void);
 
 /* WHERE the sound goes, named the way this port's audio system names a device -

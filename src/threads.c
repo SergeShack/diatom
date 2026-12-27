@@ -1,9 +1,60 @@
 /* See threads.h */
 #include "threads.h"
 
+#include <stdio.h>
+
+#define LONGEST 8
+
+static struct { double at, ms, core; } g_long[LONGEST];
+static long g_over[3], g_dry;
+static bool g_was_dry;
+
+void diatom_slow_reset(void)
+{
+	int i;
+
+	for (i = 0; i < LONGEST; i++) g_long[i].ms = 0;
+	g_over[0] = g_over[1] = g_over[2] = g_dry = 0;
+	g_was_dry = true;       /* a game starts with none, which is not running dry */
+}
+
+void diatom_slow_frame(double at_s, double ms, double core_ms)
+{
+	int i, least = 0;
+
+	if (ms <= 25) return;
+	g_over[0]++;
+	if (ms > 50) g_over[1]++;
+	if (ms > 100) g_over[2]++;
+	for (i = 1; i < LONGEST; i++) if (g_long[i].ms < g_long[least].ms) least = i;
+	if (ms <= g_long[least].ms) return;
+	g_long[least].at = at_s;
+	g_long[least].ms = ms;
+	g_long[least].core = core_ms;
+}
+
+void diatom_slow_sound(bool dry)
+{
+	if (dry && !g_was_dry) g_dry++;
+	g_was_dry = dry;
+}
+
+void diatom_slow_report(void)
+{
+	int i, n = 0;
+
+	printf("diatom: sound ran dry %ld time(s); frames over 25/50/100 ms: %ld/%ld/%ld\n",
+	       g_dry, g_over[0], g_over[1], g_over[2]);
+	for (i = 0; i < LONGEST; i++) {
+		if (g_long[i].ms <= 0) continue;
+		printf("%s %.0f ms (core %.0f) at %.1f s", n++ ? "," : "diatom: the longest:",
+		       g_long[i].ms, g_long[i].core, g_long[i].at);
+	}
+	if (n) printf("\n");
+}
+
 #ifdef __linux__
 #include <dirent.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>

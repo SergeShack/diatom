@@ -1411,6 +1411,8 @@ static int run_session_inner(const diatom_session *sn)
 	audio_forget();
 	diatom_levels_invalidate();
 	long frames = 0, geom_changes = 0, resyncs = 0;
+	int audio_frames;
+	double core_us;
 	size_t q_min = (size_t)-1, q_max = 0;
 	bool stop = false;
 
@@ -1568,8 +1570,11 @@ static int run_session_inner(const diatom_session *sn)
 	if (audio_rate != av.timing.sample_rate)
 		printf("diatom: Super Game Boy timing: resampling from %.0f Hz, "
 		       "not the %.0f Hz announced\n", audio_rate, av.timing.sample_rate);
+	/* A core with a thread of its own for the game hands sound over in bursts,
+	 * and late when the GPU's driver has a shader to build */
+	audio_frames = diatom_port_audio_deep(g_core->hw_on);
 	diatom_audio_configure(audio_rate, g_caps.audio_rate,
-	                       diatom_port_audio_start() ? g_caps.audio_buffer_frames : 0);
+	                       diatom_port_audio_start() ? audio_frames : 0);
 	diatom_audio_prime();
 
 	/* The rect is computed from BASE geometry and does not move again unless
@@ -1619,6 +1624,7 @@ static int run_session_inner(const diatom_session *sn)
 	 * warmup, because the warmup already puts frames on the panel. */
 	diatom_proto_send("RUNNING");
 	diatom_threads_mark();
+	diatom_slow_reset();
 	g_phase = PHASE_RUNNING;   /* a crash from here on is EXIT, not ERROR */
 
 	/* A set sent with RUN is watched from the first frame. A launcher that is
@@ -1723,6 +1729,8 @@ static int run_session_inner(const diatom_session *sn)
 		                                        : FAST_PRESENT_GUESS_US);
 		int ran = 0;
 
+		core_us = 0;
+		if (!fast && !g_rewinding) diatom_slow_sound(diatom_port_audio_queued() == 0);
 		g_frame_fresh = false;
 		g_audio_fast = fast || g_rewinding;
 		/* Only the last frame of a turn is drawn on the panel, so fast, a core
@@ -1769,6 +1777,7 @@ static int run_session_inner(const diatom_session *sn)
 			diatom_env_frame_shown(shown);
 
 			core_run();
+			core_us += (double)(diatom_port_now_us() - s0);
 			frames++;
 			ran++;
 
@@ -2123,6 +2132,10 @@ static int run_session_inner(const diatom_session *sn)
 
 		next_us += frame_us * periods;
 		now = diatom_port_now_us();
+		/* `stop` here is the menu's Quit: the frame that held the menu */
+		if (!stop && !fast && !g_rewinding)
+			diatom_slow_frame((double)(now - t_start) / 1e6,
+			                  (double)(now - batch_t0) / 1000.0, core_us / 1000.0);
 		late = (double)now - next_us > frame_us;
 
 		if (next_us > (double)now) {
@@ -2225,13 +2238,16 @@ static int run_session_inner(const diatom_session *sn)
 		printf("diatom: audio queued min %zu max %zu final %zu, target %d, capacity %d\n",
 		       q_min == (size_t)-1 ? 0 : q_min, q_max,
 		       diatom_port_audio_queued(),
-		       g_caps.audio_buffer_frames / 2, g_caps.audio_buffer_frames);
+		       audio_frames / 2, audio_frames);
 		printf("diatom: rate control drift %+.3f%% (max %+.3f%%)\n",
 		       diatom_audio_ratio_drift() * 100.0, 0.5);
 		diatom_env_core_log_summary();
 	}
 
-	if (g_core->hw_on) diatom_threads_report();
+	if (g_core->hw_on) {
+		diatom_threads_report();
+		diatom_slow_report();
+	}
 	diatom_core_stop(g_core);
 	/* No dlclose, but for a core that draws with GL (core.c). */
 

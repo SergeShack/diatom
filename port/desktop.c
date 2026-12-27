@@ -213,6 +213,8 @@ void diatom_port_crashed(void) { }
 
 void diatom_port_full_speed(bool on) { (void)on; }
 
+int diatom_port_audio_deep(bool deep) { (void)deep; return AUDIO_BUFFER_FRAMES; }
+
 void diatom_port_shutdown(void)
 {
 	if (g_audio)    SDL_CloseAudioDevice(g_audio);
