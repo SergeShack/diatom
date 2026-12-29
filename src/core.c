@@ -1,7 +1,7 @@
 /* Loading a core, and its lifecycle.
  *
  * Every core is dlopen'd once and NEVER unloaded, but for one that draws with
- * GL: see diatom_core_stop, the only dlclose in Diatom.
+ * GL or has a folder of its own: see kept(), and unmap(), the only dlclose in Diatom.
  * RTLD_LOCAL always. It is the only thing preventing symbol collision between
  * resident cores - measured, picodrive exports 1069 non-retro_* symbols
  * including a complete static zlib. RTLD_GLOBAL would let its crc32 answer for
@@ -60,12 +60,31 @@ static const char *dbg_base(const char *p)
 	return s ? s + 1 : p;
 }
 
+/* A core with files of its own, more than a BIOS, has them in a folder named
+ * after it and beside it: cores/scummvm for cores/scummvm_libretro.so. It is
+ * given that as its system directory, so Bios/ stays the player's. */
+static bool own_dir_find(const char *path, char *dir, size_t size)
+{
+	size_t n = strlen(path), tail = strlen("_libretro.so");
+	struct stat st;
+
+	dir[0] = '\0';
+	if (n <= tail || strcmp(path + n - tail, "_libretro.so") != 0) return false;
+	if (n - tail >= size) return false;
+	memcpy(dir, path, n - tail);
+	dir[n - tail] = '\0';
+	if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+	dir[0] = '\0';
+	return false;
+}
+
 bool diatom_core_open(diatom_core *c, const char *path)
 {
 	double t0;
 
 	memset(c, 0, sizeof *c);
 	c->path = path;
+	own_dir_find(path, c->own_dir, sizeof c->own_dir);
 
 	t0 = dbg_now_ms();
 	c->handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -186,12 +205,15 @@ int diatom_core_premap(const char *dir)
 
 	if (!d) return 0;
 	while ((e = readdir(d))) {
-		char path[1024];
+		char path[1024], own[1024];
 		size_t len = strlen(e->d_name);
 
 		if (len < 12 || strcmp(e->d_name + len - 12, "_libretro.so") != 0)
 			continue;
 		snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+		/* Not one that is unmapped after its game (kept): ScummVM is ten
+		 * times the size of any other, for a game that may never come */
+		if (own_dir_find(path, own, sizeof own)) continue;
 		if (diatom_core_resident(path)) n++;
 	}
 	closedir(d);
@@ -304,17 +326,27 @@ static void stem_of(const char *path, char *out, size_t n)
 /* A core that draws with GL is not kept. mupen64plus-next ends its emulation,
  * and lets go of the GL objects it made, only in retro_deinit, and its statics
  * are not made to go round again: RetroArch, which it is written for, unmaps a
- * core after every game. So does this. The next game maps it again. */
-static void gl_unmap(diatom_core *c)
+ * core after every game. So does this. The next game maps it again.
+ *
+ * Nor is one with a folder of its own. ScummVM is that: a whole program, with
+ * the last game's arguments, settings and plugins in its statics, and tens of
+ * megabytes it takes for a game and gives back only when it is unmapped. */
+static bool kept(const diatom_core *c)
+{
+	return !c->hw_on && !c->own_dir[0];
+}
+
+static void unmap(diatom_core *c)
 {
 	const char *path = c->path;
+	bool gl = c->hw_on;
 
 	if (c->initialized) c->deinit();
 	diatom_options_forget(c);
 	dlclose(c->handle);
 	memset(c, 0, sizeof *c);
 	c->path = path;
-	diatom_port_gl_close();
+	if (gl) diatom_port_gl_close();
 }
 
 bool diatom_core_gl_begin(diatom_core *c, unsigned max_w, unsigned max_h)
@@ -442,7 +474,7 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 
 	if (!ok) {
 		stage_clear();
-		if (c->hw_on) gl_unmap(c);
+		if (!kept(c)) unmap(c);
 		fprintf(stderr, "diatom: core refused %s\n", rom_path);
 		return false;
 	}
@@ -461,8 +493,7 @@ bool diatom_core_start(diatom_core *c, const char *rom_path)
 }
 
 /* Stops the GAME, not the core. The core stays initialized and stays mapped -
- * that is the whole of keeping cores resident. Except one that draws with GL
- * (gl_unmap). */
+ * that is the whole of keeping cores resident. Except one that isn't kept. */
 void diatom_core_stop(diatom_core *c)
 {
 	if (c->game_loaded) {
@@ -470,7 +501,7 @@ void diatom_core_stop(diatom_core *c)
 		if (c->hw_on && c->hw.context_destroy) c->hw.context_destroy();
 		c->unload_game();
 		c->game_loaded = false;
-		if (c->hw_on) gl_unmap(c);
+		if (!kept(c)) unmap(c);
 	}
 	stage_clear();
 }

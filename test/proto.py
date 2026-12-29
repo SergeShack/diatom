@@ -92,8 +92,8 @@ def main():
     with Diatom() as d:
         ready = d.line("READY")
         print(f"  READY: {ready}")
-        ck(ready is not None and "proto=12" in ready,
-           "READY announces proto=12, so a launcher knows PREMAP, LOWBATTERY, PLAYER2 and REWIND exist")
+        ck(ready is not None and "proto=13" in ready,
+           "READY announces proto=13, so a launcher knows PREMAP, LOWBATTERY, PLAYER2, REWIND and SETGUN exist")
 
         # Query. Empty is a real value - the port's default device - and the
         # launcher has to be able to tell it from "no answer".

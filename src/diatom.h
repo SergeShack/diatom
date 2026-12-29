@@ -48,6 +48,9 @@ typedef struct {
 	/* The pad it has with two sticks, a DualShock, or 0. Said once too. */
 	unsigned      stick_pad;
 	bool          pad2;      /* port 2 has been given a pad, by us */
+	unsigned      gun;       /* its light gun, or 0 */
+	/* The folder of its own, or "": see diatom_core_open */
+	char          own_dir[1024];
 	/* It draws with GL, and what it said about that. For one game: see
 	 * diatom_core_stop. */
 	bool          hw_on;
@@ -131,6 +134,20 @@ bool diatom_env_player2_get(void);
 /* Once a frame, between frames: gives the core player 2's pad when there is
  * one, whenever it comes, and the one with sticks when the gamepad has them. */
 void diatom_env_player2_tick(diatom_core *c);
+
+/* The touchscreen, for a core that asks for a pointer or a light gun: where the
+ * picture is on the screen, told whenever it moves. */
+void diatom_env_picture(diatom_rect dst);
+/* Whether the touchscreen is a light gun in port 1, for a core that has one.
+ * Held across games. */
+void diatom_env_gun(bool on);
+bool diatom_env_gun_get(void);
+/* Once a frame, between frames: puts the gun in, or the pad back. */
+void diatom_env_gun_tick(diatom_core *c);
+
+/* Whether the core has asked to be shut down since diatom_env_bind: its game
+ * was quit from inside. */
+bool diatom_env_shutdown(void);
 
 /* Discs (src/env.c). begin before a core can declare its drive, take after. */
 void diatom_disc_begin(void);
@@ -231,6 +248,8 @@ typedef enum {
 	DIATOM_MSG_SETLOWBATTERY,/* show it over the game, or not: `on`, `blink` */
 	DIATOM_MSG_PLAYER2,      /* report whether a gamepad is player 2 */
 	DIATOM_MSG_SETPLAYER2,   /* make it that, or player 1 again: `on` */
+	DIATOM_MSG_GUN,          /* report whether the touchscreen is a light gun */
+	DIATOM_MSG_SETGUN,       /* make it one, or put the pad back: `on` */
 	/* The launcher went away - or was displaced by a newer one, which means
 	 * the same thing. The game keeps running. */
 	DIATOM_MSG_HANGUP

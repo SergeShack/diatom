@@ -1488,6 +1488,11 @@ uint32_t diatom_port_input_state(int player) { return player ? 0 : g_buttons; }
 void diatom_port_input_player2(bool on) { (void)on; }
 void diatom_port_input_genesis(bool on) { (void)on; }
 void diatom_port_input_n64(bool on) { (void)on; }
+bool diatom_port_input_touch(int *x, int *y, bool *down)
+{
+	(void)x; (void)y; (void)down;
+	return false;
+}
 
 /* No GL for a core to draw with here */
 bool diatom_port_gl_open(int major, int minor) { (void)major; (void)minor; return false; }

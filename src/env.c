@@ -39,6 +39,7 @@ static bool              g_geometry_dirty;
 static int               g_new_w, g_new_h;
 static double            g_new_aspect;
 static uint32_t          g_suppress[2];
+static bool              g_shutdown;      /* the core has asked to end */
 
 void diatom_env_suppress(int player, uint32_t mask)
 {
@@ -312,6 +313,10 @@ static bool env_cb(unsigned cmd, void *data)
 
 	/* ---- paths - supplied by the host, never by the port ----------------- */
 	case MASK(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY):
+		if (g_bound->own_dir[0]) {
+			*(const char **)data = g_bound->own_dir;
+			return true;
+		}
 		*(const char **)data = g_policy->system_dir;
 		return g_policy->system_dir != NULL;
 	case MASK(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY):
@@ -376,12 +381,19 @@ static bool env_cb(unsigned cmd, void *data)
 		unsigned i;
 
 		if (!info || !g_bound) return true;
-		g_bound->stick_pad = 0;
-		for (i = 0; info->types && i < info->num_types; i++)
+		g_bound->stick_pad = g_bound->gun = 0;
+		for (i = 0; info->types && i < info->num_types; i++) {
 			if (info->types[i].desc && !strcasecmp(info->types[i].desc, "dualshock"))
 				g_bound->stick_pad = info->types[i].id;
+			if ((info->types[i].id & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN)
+				g_bound->gun = info->types[i].id;
+		}
 		return true;
 	}
+	/* The game was quit from inside, as ScummVM's can be. */
+	case MASK(RETRO_ENVIRONMENT_SHUTDOWN):
+		g_shutdown = true;
+		return true;
 
 	/* ---- kept for achievements ------------------------------------------- */
 	/* Both were in the ignore list above until 2026-08-29. The map in
@@ -456,11 +468,102 @@ static struct {
 
 static bool latched(void) { return g_bound && g_bound->hw_on; }
 
+/* ---- the touchscreen --------------------------------------------------------
+ *
+ * One finger, as the pointer or as a light gun in port 1. Read once a frame,
+ * and what a core gets is this copy. */
+#define TRIGGER_DELAY 2     /* frames the gun is aimed before it shoots: a game
+                             * may read where it points a frame before it reads
+                             * the trigger, and that was the last shot's place */
+#define TRIGGER_HOLD  3     /* and the least it is held, for a quick tap */
+static diatom_rect g_picture;
+static bool        g_gun;           /* wanted */
+static bool        g_gun_in;        /* and in port 1 */
+static struct {
+	bool    down;               /* a finger, and it landed on the picture */
+	bool    off;                /* the gun points beside the picture */
+	bool    was;                /* a finger, wherever it landed */
+	int16_t x, y;               /* the last place, by libretro's -7fff to 7fff */
+	int     aim, hold;          /* frames until the trigger, and it is still down */
+	int     reload;             /* frames R1 has been down */
+} g_touch;
+
+void diatom_env_picture(diatom_rect dst) { g_picture = dst; }
+
+static int16_t touch_axis(int v, int at, int size)
+{
+	long r = size > 1 ? (long)(v - at) * 0xfffe / (size - 1) - 0x7fff : 0;
+
+	return (int16_t)(r < -0x7fff ? -0x7fff : r > 0x7fff ? 0x7fff : r);
+}
+
+static void touch_tick(void)
+{
+	const diatom_rect *p = &g_picture;
+	int x, y;
+	bool down, on;
+
+	if (!(diatom_port_input_state(0) & ~g_suppress[0] & DIATOM_BIT(DIATOM_BTN_R1)))
+		g_touch.reload = 0;
+	else if (g_touch.reload <= TRIGGER_DELAY)
+		g_touch.reload++;
+	if (!diatom_port_input_touch(&x, &y, &down)) return;
+	on = x >= p->x && x < p->x + p->w && y >= p->y && y < p->y + p->h;
+	if (down) {
+		g_touch.x = touch_axis(x, p->x, p->w);
+		g_touch.y = touch_axis(y, p->y, p->h);
+		g_touch.off = !on;
+		if (!g_touch.was) {
+			g_touch.down = on;
+			g_touch.aim  = TRIGGER_DELAY + 1;
+			g_touch.hold = 0;
+		}
+	} else {
+		g_touch.down = false;
+	}
+	g_touch.was = down;
+	if (g_touch.hold) g_touch.hold--;
+	if (g_touch.aim && !--g_touch.aim) g_touch.hold = TRIGGER_HOLD;
+}
+
+static int16_t pointer_state(unsigned index, unsigned id)
+{
+	if (index) return 0;
+	switch (id) {
+	case RETRO_DEVICE_ID_POINTER_X:       return g_touch.x;
+	case RETRO_DEVICE_ID_POINTER_Y:       return g_touch.y;
+	case RETRO_DEVICE_ID_POINTER_PRESSED: return g_touch.down;
+	case RETRO_DEVICE_ID_POINTER_COUNT:   return g_touch.down;
+	default:                              return 0;
+	}
+}
+
+/* R1 is a shot beside the screen, which is how these games reload, and START
+ * the gun's own. */
+static int16_t gun_state(unsigned id, uint32_t buttons)
+{
+	switch (id) {
+	case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X:     return g_touch.x;
+	case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y:     return g_touch.y;
+	case RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN: return g_touch.reload || g_touch.off;
+	case RETRO_DEVICE_ID_LIGHTGUN_RELOAD:       return g_touch.reload > TRIGGER_DELAY;
+	case RETRO_DEVICE_ID_LIGHTGUN_TRIGGER:
+		return !g_touch.aim && (g_touch.was || g_touch.hold);
+	case RETRO_DEVICE_ID_LIGHTGUN_START:
+		return (buttons & DIATOM_BIT(DIATOM_BTN_START)) != 0;
+	case RETRO_DEVICE_ID_LIGHTGUN_SELECT:
+		return (buttons & DIATOM_BIT(DIATOM_BTN_SELECT)) != 0;
+	default:
+		return 0;
+	}
+}
+
 static void cb_input_poll(void)
 {
 	if (latched()) return;
 	diatom_port_input_poll();
 	turbo_tick();
+	touch_tick();
 }
 
 void diatom_env_input_latch(void)
@@ -470,6 +573,7 @@ void diatom_env_input_latch(void)
 	if (!latched()) return;
 	diatom_port_input_poll();
 	turbo_tick();
+	touch_tick();
 	for (p = 0; p < 2; p++) {
 		g_latch.buttons[p] = diatom_port_input_state(p);
 		if (!g_sticks_on[p] || !diatom_port_input_sticks(p, g_latch.axes[p]))
@@ -776,10 +880,12 @@ static int16_t cb_input_state(unsigned port, unsigned device,
 		if (!diatom_port_input_sticks((int)port, axes)) return 0;
 		return axes[index * 2 + id];
 	}
-	if (device != RETRO_DEVICE_JOYPAD) return 0;
+	if (device == RETRO_DEVICE_POINTER) return port ? 0 : pointer_state(index, id);
 
 	state = (latched() ? g_latch.buttons[port] : diatom_port_input_state((int)port)) &
 	        ~g_suppress[port];
+	if (device == RETRO_DEVICE_LIGHTGUN) return port ? 0 : gun_state(id, state);
+	if (device != RETRO_DEVICE_JOYPAD) return 0;
 
 	/* OR, not first-match. Under an identity map no two canonical buttons
 	 * share a target so returning the first was always correct; remapping
@@ -884,6 +990,7 @@ void diatom_env_bind(diatom_core *c, diatom_policy *p, diatom_port_caps *caps)
 	/* The last core's, and never this one's: a core that wants it hands it
 	 * over again as it loads the game (mGBA does, in retro_load_game). */
 	g_frame_status = NULL;
+	g_shutdown = false;
 
 	/* Bind the option table BEFORE set_environment: a core declares its
 	 * options from inside that call, and they must land in its own table. */
@@ -916,6 +1023,9 @@ void diatom_env_pad_set(diatom_core *c)
 	g_sticks_on[0] = (c->stick_pad || g_sticks_plain) && diatom_port_input_sticks(0, axes);
 	diatom_port_input_sticks_use(0, g_sticks_on[0]);
 	c->set_controller_port_device(0, (unsigned)pad_for(c, g_sticks_on[0]));
+	g_gun_in = false;
+	memset(&g_touch, 0, sizeof g_touch);
+	diatom_env_gun_tick(c);
 
 	/* A pad given to port 2 for an earlier game is still in it: the core
 	 * stays loaded between games. Taken back to the plain one, and otherwise
@@ -955,6 +1065,20 @@ void diatom_env_player2_tick(diatom_core *c)
 	c->pad2 = true;
 	c->set_controller_port_device(1, (unsigned)want);
 }
+
+void diatom_env_gun(bool on) { g_gun = on; }
+bool diatom_env_gun_get(void) { return g_gun; }
+
+void diatom_env_gun_tick(diatom_core *c)
+{
+	bool want = g_gun && c->gun;
+
+	if (want == g_gun_in) return;
+	g_gun_in = want;
+	c->set_controller_port_device(0, want ? c->gun : (unsigned)pad_for(c, g_sticks_on[0]));
+}
+
+bool diatom_env_shutdown(void) { return g_shutdown; }
 
 /* ---- discs ---------------------------------------------------------------- */
 

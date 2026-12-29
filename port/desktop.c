@@ -518,6 +518,22 @@ void diatom_port_input_player2(bool on) { (void)on; }
 void diatom_port_input_genesis(bool on) { (void)on; }
 void diatom_port_input_n64(bool on) { (void)on; }
 
+/* The mouse is the finger: with its left button down it touches */
+bool diatom_port_input_touch(int *x, int *y, bool *down)
+{
+	int w, h, rw, rh;
+
+	if (!g_window || !g_renderer) return false;
+	*down = (SDL_GetMouseState(x, y) & SDL_BUTTON(1)) != 0;
+	SDL_GetWindowSize(g_window, &w, &h);
+	SDL_GetRendererOutputSize(g_renderer, &rw, &rh);
+	if (w > 0 && h > 0) {
+		*x = *x * rw / w;
+		*y = *y * rh / h;
+	}
+	return true;
+}
+
 /* Digital only here */
 bool diatom_port_input_sticks(int player, int16_t axes[4])
 {

@@ -306,6 +306,11 @@ void     diatom_port_input_n64(bool on);
  * is none, which is every port but the RK3566's. */
 bool     diatom_port_input_sticks(int player, int16_t axes[4]);
 
+/* A finger on the touchscreen: where it is on the surface, or was last, and
+ * whether it is there, or was at any moment since the last poll. False when the
+ * device has no touchscreen, which is every one but the RG ARC-D. */
+bool     diatom_port_input_touch(int *x, int *y, bool *down);
+
 /* Whether the core reads that player's sticks. While it does, the left one is
  * no longer the d-pad as well in diatom_port_input_state(). */
 void     diatom_port_input_sticks_use(int player, bool on);

@@ -199,6 +199,8 @@ static void parse_line(char *line, diatom_msg *out)
 	else if (!strcmp(field, "SETLOWBATTERY")) out->kind = DIATOM_MSG_SETLOWBATTERY;
 	else if (!strcmp(field, "PLAYER2"))       out->kind = DIATOM_MSG_PLAYER2;
 	else if (!strcmp(field, "SETPLAYER2"))    out->kind = DIATOM_MSG_SETPLAYER2;
+	else if (!strcmp(field, "GUN"))           out->kind = DIATOM_MSG_GUN;
+	else if (!strcmp(field, "SETGUN"))        out->kind = DIATOM_MSG_SETGUN;
 	else {
 		log_(DIATOM_LOG_WARN, "proto: ignoring unknown verb '%s'", field);
 		out->kind = DIATOM_MSG_NONE;
@@ -382,7 +384,9 @@ diatom_msg_kind diatom_proto_poll(diatom_msg *out, int timeout_ms, bool running)
 		/* proto=12 adds rewind, on MENU+L1. Additive - an old launcher ignores
 		 * REWIND - and bumped for fast forward's reason: a new one can tell
 		 * whether the button will answer. */
-		diatom_proto_send("READY\tproto=12\tstate=%s", running ? "running" : "idle");
+		/* proto=13 adds the light gun. Additive: an old Diatom ignores SETGUN
+		 * and the game has its pad, as before. */
+		diatom_proto_send("READY\tproto=13\tstate=%s", running ? "running" : "idle");
 		/* A displaced launcher is a vanished one, and every loop already
 		 * knows what that means - the in-game menu resumes the game. Said
 		 * after READY, so the new launcher hears where things stand first. */

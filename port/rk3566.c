@@ -267,6 +267,7 @@ static int      g_home_fd = -1;     /* Function: "adc-keys-home" */
 static int      g_stick_fd = -1;    /* the sticks: "adc-joystick" */
 static int      g_keys_fd = -1;     /* the volume keys: "gpio-keys-vol" */
 static int      g_jack_fd = -1;     /* the codec's jack switch */
+static int      g_touch_fd = -1;    /* the RG ARC-D's touchscreen */
 static uint32_t g_buttons;
 static uint32_t g_stick;            /* the left stick, as d-pad buttons */
 static bool     g_sticks_used[2];   /* the core reads a player's: not the d-pad too */
@@ -438,6 +439,48 @@ static void port_logf(diatom_log_level lvl, const char *fmt, ...)
 
 /* ==================== levels ================================================ */
 
+/* The touchscreen, one finger of it: the kernel gives the first one on ABS_X and
+ * ABS_Y as well, whichever of them is on the glass. */
+static int  g_touch_raw[2];
+static int  g_touch_min[2], g_touch_max[2];
+static bool g_touch_down;
+
+static void touch_resync(void)
+{
+	unsigned long keys[NLONGS(KEY_MAX)];
+	struct input_absinfo info;
+	int a;
+
+	g_touch_down = false;
+	if (g_touch_fd < 0) return;
+	memset(keys, 0, sizeof keys);
+	if (ioctl(g_touch_fd, EVIOCGKEY(sizeof keys), keys) == 0)
+		g_touch_down = BIT_IS_SET(keys, BTN_TOUCH);
+	for (a = 0; a < 2; a++) {
+		if (ioctl(g_touch_fd, EVIOCGABS(a ? ABS_Y : ABS_X), &info) < 0) continue;
+		g_touch_raw[a] = info.value;
+		g_touch_min[a] = info.minimum;
+		g_touch_max[a] = info.maximum;
+	}
+}
+
+static void touch_open(int fd)
+{
+	g_touch_fd = fd;
+	touch_resync();
+	port_logf(DIATOM_LOG_INFO, "rk3566: touchscreen, x %d to %d, y %d to %d",
+	          g_touch_min[0], g_touch_max[0], g_touch_min[1], g_touch_max[1]);
+}
+
+/* A raw place on an axis of `size` pixels */
+static int touch_scale(int a, int size)
+{
+	int range = g_touch_max[a] - g_touch_min[a];
+	int v = range > 0 ? (int)((long)(g_touch_raw[a] - g_touch_min[a]) * (size - 1) / range) : 0;
+
+	return v < 0 ? 0 : v >= size ? size - 1 : v;
+}
+
 /* Every input device this port reads, found by what each reports, not by
  * number, in one pass that closes only what it passes over (pixel2.c says what
  * closing one costs). */
@@ -465,6 +508,8 @@ static void input_scan(void)
 		else if (g_home_fd < 0 && BIT_IS_SET(keys, BTN_BACK))           g_home_fd = fd;
 		else if (g_stick_fd < 0 && BIT_IS_SET(abs_, ABS_X) &&
 		         !BIT_IS_SET(keys, BTN_TOUCH))                          g_stick_fd = fd;
+		else if (g_touch_fd < 0 && BIT_IS_SET(abs_, ABS_X) &&
+		         BIT_IS_SET(keys, BTN_TOUCH))                           touch_open(fd);
 		else if (g_keys_fd < 0 && BIT_IS_SET(keys, KEY_VOLUMEUP))       g_keys_fd = fd;
 		else if (g_jack_fd < 0 && BIT_IS_SET(sw, SW_HEADPHONE_INSERT))  g_jack_fd = fd;
 		else kept = false;
@@ -1837,6 +1882,46 @@ static void poll_stick(void)
 		}
 }
 
+/* ---------- the touchscreen ------------------------------------------------- */
+
+static bool g_touch_tapped;         /* down at some moment since the last poll */
+
+static void poll_touch(void)
+{
+	struct input_event ev[64];
+	ssize_t n;
+	size_t i;
+
+	g_touch_tapped = g_touch_down;
+	while (g_touch_fd >= 0 && (n = read(g_touch_fd, ev, sizeof ev)) > 0)
+		for (i = 0; i < (size_t)n / sizeof ev[0]; i++) {
+			if (ev[i].type == EV_SYN && ev[i].code == SYN_DROPPED) touch_resync();
+			else if (ev[i].type == EV_KEY && ev[i].code == BTN_TOUCH) {
+				g_touch_down = ev[i].value != 0;
+			} else if (ev[i].type == EV_ABS && ev[i].code == ABS_X) {
+				g_touch_raw[0] = ev[i].value;
+			} else if (ev[i].type == EV_ABS && ev[i].code == ABS_Y) {
+				g_touch_raw[1] = ev[i].value;
+			}
+			if (g_touch_down) g_touch_tapped = true;
+		}
+}
+
+/* The panel's own places are turned as its pixels are: the top of the picture
+ * is at the right of the panel (to_clip). */
+bool diatom_port_input_touch(int *x, int *y, bool *down)
+{
+	int px, py;
+
+	if (g_touch_fd < 0 || g_hdmi.up) return false;
+	px = touch_scale(0, g_panel_w);
+	py = touch_scale(1, g_panel_h);
+	*x = g_turned ? py : px;
+	*y = g_turned ? g_panel_w - 1 - px : py;
+	*down = g_touch_tapped;
+	return true;
+}
+
 /* ---------- gamepads that come and go -------------------------------------- */
 
 /* A Bluetooth or USB gamepad, added to the device's own as the same player:
@@ -1897,7 +1982,7 @@ static dev_t fd_dev(int fd)
 
 static bool dev_open(dev_t d)
 {
-	const int own[] = { g_pad_fd, g_home_fd, g_stick_fd, g_keys_fd, g_jack_fd };
+	const int own[] = { g_pad_fd, g_home_fd, g_stick_fd, g_keys_fd, g_jack_fd, g_touch_fd };
 	size_t i;
 
 	for (i = 0; i < sizeof own / sizeof own[0]; i++)
@@ -2076,6 +2161,7 @@ void diatom_port_input_poll(void)
 	poll_buttons(g_home_fd);
 	poll_buttons(g_pad_fd);
 	poll_stick();
+	poll_touch();
 	ext_scan();
 	for (i = 0; i < EXT_MAX; i++)
 		if (g_ext[i].fd >= 0) ext_poll(&g_ext[i]);
@@ -2232,6 +2318,8 @@ void diatom_port_input_reset(void)
 	while (g_home_fd >= 0 && read(g_home_fd, ev, sizeof ev) > 0) { }
 	while (g_stick_fd >= 0 && read(g_stick_fd, ev, sizeof ev) > 0) { }
 	while (g_keys_fd >= 0 && read(g_keys_fd, ev, sizeof ev) > 0) { }
+	while (g_touch_fd >= 0 && read(g_touch_fd, ev, sizeof ev) > 0) { }
+	touch_resync();
 	memset(g_level_key, 0, sizeof g_level_key);
 	sticks_settings();
 	pad_resync();
@@ -2544,6 +2632,7 @@ void diatom_port_shutdown(void)
 	if (g_stick_fd >= 0) close(g_stick_fd);
 	if (g_keys_fd >= 0)  close(g_keys_fd);
 	if (g_jack_fd >= 0)  close(g_jack_fd);
+	if (g_touch_fd >= 0) close(g_touch_fd);
 	if (g_audio)         SDL_CloseAudioDevice(g_audio);
 	SDL_Quit();
 	/* The GBM surface and device go with the process: the buffer on glass

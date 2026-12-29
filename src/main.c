@@ -675,6 +675,7 @@ static void apply_display(int mode, diatom_filter filter)
 	       diatom_modes[mode].name, filter_name(filter),
 	       g_dst.w, g_dst.h, g_dst.x, g_dst.y, diatom_modes[mode].note);
 	fflush(stdout);
+	diatom_env_picture(g_dst);
 
 	/* Reported from the ONE place the mode ever changes, so a launcher hears
 	 * about it whether it asked or the rect settled underneath it. `rect=` is
@@ -1176,6 +1177,22 @@ static void player2_set(const diatom_msg *m)
 	player2_emit();
 }
 
+/* ---- the light gun --------------------------------------------------------
+ *
+ * Whether the touchscreen is a gun in port 1 in place of the pad, for a core
+ * that has one. Held across sessions and at any moment, like the second
+ * player. */
+static void gun_emit(void)
+{
+	diatom_proto_send("GUN\ton=%d", diatom_env_gun_get() ? 1 : 0);
+}
+
+static void gun_set(const diatom_msg *m)
+{
+	diatom_env_gun(m->on != 0);
+	gun_emit();
+}
+
 /* ---- channels ------------------------------------------------------------
  *
  * Which ears hear what, for a player who hears with one. The launcher decides
@@ -1315,6 +1332,8 @@ static bool state_plane_msg(const diatom_msg *m)
 	case DIATOM_MSG_SETLOWBATTERY: low_battery_set(m); return true;
 	case DIATOM_MSG_PLAYER2:    player2_emit();  return true;
 	case DIATOM_MSG_SETPLAYER2: player2_set(m);  return true;
+	case DIATOM_MSG_GUN:        gun_emit();      return true;
+	case DIATOM_MSG_SETGUN:     gun_set(m);      return true;
 	case DIATOM_MSG_CHANNELS:    channels_emit();  return true;
 	case DIATOM_MSG_SETCHANNELS: channels_set(m);  return true;
 	case DIATOM_MSG_PREMAP:
@@ -1385,6 +1404,8 @@ static int run_session_inner(const diatom_session *sn)
 	uint64_t t_start, paused_us = 0;   /* menu time, excluded from the rate */
 	uint32_t buttons = 0, prev_buttons = 0, held_at_entry = 0;
 	uint32_t held2 = 0;         /* held_at_entry, player 2's */
+	int touch_x, touch_y;
+	bool touched;
 	uint32_t chord_hold = 0;    /* L1 and R1, while they belong to MENU */
 	long     rewind_turns = 0;  /* refreshes since this rewind began */
 	bool     late = false;      /* the loop is behind: no time for extras */
@@ -1519,7 +1540,9 @@ static int run_session_inner(const diatom_session *sn)
 	 * Except a DualShock, which a PlayStation game reads its sticks from:
 	 * that one is asked for, on a device with sticks (diatom_env_pad_set). */
 	diatom_port_input_n64(sn->tag && !strncmp(sn->tag, "N64", 3));
-	diatom_env_sticks_plain(sn->tag && !strncmp(sn->tag, "N64", 3));
+	/* ScummVM's cursor is moved by the left stick, at the speed it is pushed */
+	diatom_env_sticks_plain(sn->tag && (!strncmp(sn->tag, "N64", 3) ||
+	                                    !strcmp(sn->tag, "SCUMMVM")));
 	diatom_env_pad_set(g_core);
 
 	/* By the launcher's tag: `console` comes only with achievements, and the
@@ -1951,9 +1974,12 @@ static int run_session_inner(const diatom_session *sn)
 		audio_tick();
 
 		diatom_env_player2_tick(g_core);
+		diatom_env_gun_tick(g_core);
+		if (diatom_env_shutdown()) stop = true;
 
 		buttons = diatom_port_input_state(0);
-		idle_note_input((buttons | diatom_port_input_state(1)) != 0);
+		idle_note_input((buttons | diatom_port_input_state(1)) != 0 ||
+		                (diatom_port_input_touch(&touch_x, &touch_y, &touched) && touched));
 
 		/* Latched at whichever entry point began these frames - game start or
 		 * menu resume - and narrowed here: a button the player has genuinely
@@ -2253,7 +2279,7 @@ static int run_session_inner(const diatom_session *sn)
 		diatom_slow_report();
 	}
 	diatom_core_stop(g_core);
-	/* No dlclose, but for a core that draws with GL (core.c). */
+	/* No dlclose, but for a core that isn't kept (core.c). */
 
 	/* Stop presenting BEFORE saying so. The launcher begins drawing the moment
 	 * it reads EXIT, and until this call returned the flip thread could still
