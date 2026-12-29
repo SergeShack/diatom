@@ -1523,8 +1523,12 @@ static int run_session_inner(const diatom_session *sn)
 	diatom_env_pad_set(g_core);
 
 	/* By the launcher's tag: `console` comes only with achievements, and the
-	 * core is the Master System's and Game Gear's too, with other buttons. */
-	diatom_port_input_genesis(sn->tag && !strcmp(sn->tag, "MD"));
+	 * core is the Master System's and Game Gear's too, with other buttons.
+	 * The Sega CD and the 32X are played with a Genesis pad, and PicoDrive has
+	 * its six buttons where Genesis Plus GX does. */
+	diatom_port_input_genesis(sn->tag && (!strcmp(sn->tag, "MD") ||
+	                                      !strcmp(sn->tag, "SCD") ||
+	                                      !strcmp(sn->tag, "32X")));
 
 	/* SRAM first: it is the game's own data and is not optional. A state, if
 	 * the launcher asked for one, is layered on top - and a state that fails
