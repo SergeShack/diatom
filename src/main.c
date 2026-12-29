@@ -1734,7 +1734,7 @@ static int run_session_inner(const diatom_session *sn)
 		int ran = 0;
 
 		core_us = 0;
-		if (!fast && !g_rewinding) diatom_slow_sound(diatom_port_audio_queued() == 0);
+		if (!fast && !g_rewinding) diatom_slow_sound(diatom_port_audio_queued());
 		g_frame_fresh = false;
 		g_audio_fast = fast || g_rewinding;
 		/* Only the last frame of a turn is drawn on the panel, so fast, a core

@@ -78,6 +78,11 @@
  * October), so a game and a song sound alike. Not HDMI, which has its
  * own path. */
 #define RK817_HEADROOM 0.7943f
+/* 5 dB down for a core that draws with GL, the Nintendo 64's: its games mix
+ * their sound up to full scale and past it, cut flat there, and a peak cut flat
+ * comes out higher than any of its samples once it is filtered, by 2.6 dB in
+ * the one that crackled on the speaker with 2 dB down. */
+#define RK817_HEADROOM_LOUD 0.5623f
 
 /* ---------- the display ---------------------------------------------------- */
 
@@ -1670,10 +1675,12 @@ void diatom_port_audio_get(char *out, size_t cap)
 }
 
 static int g_audio_frames = AUDIO_BUFFER_FRAMES;
+static float g_headroom = RK817_HEADROOM;
 
 int diatom_port_audio_deep(bool deep)
 {
 	g_audio_frames = deep ? AUDIO_DEEP_FRAMES : AUDIO_BUFFER_FRAMES;
+	g_headroom = deep ? RK817_HEADROOM_LOUD : RK817_HEADROOM;
 	return g_audio_frames;
 }
 
@@ -1697,7 +1704,7 @@ size_t diatom_port_audio_write(const int16_t *frames, size_t n)
 		static int16_t down[AUDIO_DEEP_FRAMES * 2];
 		size_t i;
 
-		for (i = 0; i < n * 2; i++) down[i] = (int16_t)(frames[i] * RK817_HEADROOM);
+		for (i = 0; i < n * 2; i++) down[i] = (int16_t)(frames[i] * g_headroom);
 		frames = down;
 	}
 	SDL_QueueAudio(g_audio, frames, (Uint32)(n * AUDIO_FRAME_BYTES));
