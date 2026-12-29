@@ -275,6 +275,10 @@ static bool     g_has_cz;           /* six face buttons: the RG ARC-D's */
 static bool     g_genesis;          /* and the game is for a pad with the same six */
 static bool     g_n64;              /* the game is a Nintendo 64 one */
 static uint8_t  g_n64_c;            /* the C buttons held: N64_C_* */
+static bool     g_n64_dpad;         /* its d-pad is the pad's own, not the stick */
+static bool     g_n64_tap;          /* SELECT is down, and nothing else has been */
+static int64_t  g_n64_tap_us;       /* since when */
+#define N64_TAP_US 400000           /* held longer, it was not a tap */
 enum { N64_C_UP = 1, N64_C_DOWN = 2, N64_C_LEFT = 4, N64_C_RIGHT = 8 };
 
 /* Kernel code -> Diatom button.
@@ -1730,6 +1734,7 @@ static void pad_resync(void)
 
 	g_buttons = 0;
 	g_n64_c = 0;
+	g_n64_tap = false;
 	for (i = 0; i < 2; i++) {
 		if (fds[i] < 0) continue;
 		memset(keys, 0, sizeof keys);
@@ -1769,6 +1774,28 @@ static struct {
 	bool bright;         /* went down with MENU held */
 } g_level_key[2];
 
+/* On a device with no stick, a tap of SELECT in a Nintendo 64 game swaps what
+ * the d-pad is, for the games that read only the pad's own d-pad. Held, or with
+ * any other key down, it is not a tap: that is dpad_is_stick's. Called before
+ * the key is counted in g_buttons. */
+static void n64_tap(const struct input_event *e)
+{
+	int64_t t = (int64_t)e->time.tv_sec * 1000000 + e->time.tv_usec;
+
+	if (!g_n64 || g_stick_fd >= 0) return;
+	if (e->value) {
+		g_n64_tap = e->code == BTN_SELECT && !g_buttons && !g_n64_c;
+		g_n64_tap_us = t;
+	} else if (e->code == BTN_SELECT) {
+		if (g_n64_tap && t - g_n64_tap_us < N64_TAP_US) {
+			g_n64_dpad = !g_n64_dpad;
+			port_logf(DIATOM_LOG_INFO, "rk3566: the d-pad is the %s",
+			          g_n64_dpad ? "d-pad" : "stick");
+		}
+		g_n64_tap = false;
+	}
+}
+
 static void poll_buttons(int fd)
 {
 	struct input_event ev[32];
@@ -1784,6 +1811,7 @@ static void poll_buttons(int fd)
 			if (ev[i].type != EV_KEY || ev[i].value == 2) continue;
 			if (g_input_debug)
 				port_logf(DIATOM_LOG_DEBUG, "key %d -> %d", ev[i].code, ev[i].value);
+			n64_tap(&ev[i]);
 			for (k = 0; k < sizeof keymap / sizeof keymap[0]; k++) {
 				if (keymap[k].code != ev[i].code) continue;
 				own_key(k, ev[i].value != 0);
@@ -2080,10 +2108,13 @@ void diatom_port_input_poll(void)
 #define DPAD_BITS (DIATOM_BIT(DIATOM_BTN_UP) | DIATOM_BIT(DIATOM_BTN_DOWN) | \
                    DIATOM_BIT(DIATOM_BTN_LEFT) | DIATOM_BIT(DIATOM_BTN_RIGHT))
 
-/* Whether the device's own d-pad stands in for the stick it hasn't got */
+/* Whether the device's own d-pad stands in for the stick it hasn't got: until a
+ * tap of SELECT says otherwise (n64_tap), and the other way while it is held */
 static bool dpad_is_stick(void)
 {
-	return g_n64 && g_stick_fd < 0 && !(g_buttons & DIATOM_BIT(DIATOM_BTN_SELECT));
+	bool held = (g_buttons & DIATOM_BIT(DIATOM_BTN_SELECT)) != 0;
+
+	return g_n64 && g_stick_fd < 0 && held == g_n64_dpad;
 }
 
 /* The device's own keys as a Nintendo 64 pad's stick and C buttons. All the way
@@ -2187,6 +2218,7 @@ void diatom_port_input_genesis(bool on)
 
 void diatom_port_input_n64(bool on)
 {
+	g_n64_dpad = false;      /* every game starts with the stick */
 	if (on == g_n64) return;
 	g_n64 = on;
 	pad_resync();
