@@ -624,3 +624,6 @@ static bool g_muted;
 void diatom_port_mute_set(bool on) { g_muted = on; }
 bool diatom_port_mute_get(void) { return g_muted; }
 void diatom_port_fast_clock(bool on) { (void)on; }
+
+/* No output for a television */
+void diatom_port_tv(const diatom_tv *tv) { (void)tv; }

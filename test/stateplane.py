@@ -66,7 +66,7 @@ def check_that(name, cond, got):
     if not cond: fails.append(name)
 
 print("READY:", (r := drain(2.0)))
-check("proto version", [x for x in r if x.startswith("READY")][0].split("\t")[1], "proto=13")
+check("proto version", [x for x in r if x.startswith("READY")][0].split("\t")[1], "proto=14")
 
 # Before any RUN: identity must already be identity, not "everything unbound".
 send("MAP"); check("map is identity while idle", drain(), ["MAP\tmap=identity"])
@@ -357,6 +357,18 @@ send("SETGUN\ton=1"); got = drain(1.0)
 check_that("SETGUN is acknowledged with the new state", any(l == "GUN\ton=1" for l in got), got)
 send("SETGUN\ton=0"); got = drain(1.0)
 check_that("and the pad put back", any(l == "GUN\ton=0" for l in got), got)
+
+# The picture on a television: held, answered, and a wrong name changes nothing.
+send("TV"); got = drain(1.0)
+check_that("TV answers before anyone has set it", any(l == "TV\tmode=original" for l in got), got)
+send("SETTV\tmode=full"); got = drain(1.0)
+check_that("SETTV is acknowledged with the new mode", any(l == "TV\tmode=full" for l in got), got)
+send("SETTV\tmode=round"); got = drain(1.0)
+check_that("an unknown one is refused", any("code=bad_tv" in l for l in got), got)
+send("TV"); got = drain(1.0)
+check_that("and changes nothing", any(l == "TV\tmode=full" for l in got), got)
+send("SETTV\tmode=original"); got = drain(1.0)
+check_that("and back", any(l == "TV\tmode=original" for l in got), got)
 
 # Channels: a second on the left alone, then stereo again. Left and not right,
 # so the quiet check below, which reads the left channel, is not disturbed;

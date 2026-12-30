@@ -124,7 +124,10 @@ typedef struct {
 	diatom_pixfmt fmt;
 	diatom_rect   dst;
 	diatom_filter filter;
+	diatom_tv     tv;       /* and where it goes on HDMI */
 } mailbox_frame;
+
+static diatom_tv g_tv;      /* for the next frames; the host's thread's */
 
 static mailbox_frame    g_frames[MAILBOX_FRAMES];
 static pthread_t        g_thread;
@@ -929,17 +932,23 @@ static GLuint frame_texture(int i)
 static float frame_w(int i) { return (float)(g_frames[i].gl ? g_gl.w : g_frames[i].w); }
 static float frame_h(int i) { return (float)(g_frames[i].gl ? g_gl.h : g_frames[i].h); }
 
-/* Draw one frame and whatever is over it, onto the current target. `zoom` is
- * how much larger than the surface the target's viewport is. */
+/* Draw one frame and whatever is over it, onto the current target: the HDMI
+ * screen where `tv` says so. There the game has a place of its own, and what is
+ * over it keeps the middle of the screen, in the panel's shape. */
 static void draw_scene(const mailbox_frame *f, GLuint tex, float tex_w, float tex_h, bool overlay_live, bool osd_live,
                        int osd_kind, int osd_level, int osd_max, bool lowbat,
-                       bool turned, float zoom)
+                       bool turned, const struct hdmi_out *tv)
 {
-	/* On HDMI the surface is scaled again, by 2.25 at 1080 lines: nearest
-	 * would make some pixels wider than others, so it is always sharp. */
-	bool   sharp = f->filter == DIATOM_FILTER_SHARP || zoom != 1.0f;
+	diatom_rect at = f->dst, clip;
+	/* On HDMI no scale is a whole one: nearest would make some pixels wider
+	 * than others, so it is always sharp. */
+	bool   sharp = f->filter == DIATOM_FILTER_SHARP || tv;
 	GLuint prog = sharp ? g_prog_sharp : g_prog_plain;
 	GLint  filter = sharp ? GL_LINEAR : GL_NEAREST;
+
+	if (tv)
+		at = diatom_tv_rect(&f->tv, f->dst, g_surface_w, g_surface_h,
+		                    tv->mode.hdisplay, tv->mode.vdisplay, &clip);
 
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
@@ -954,11 +963,21 @@ static void draw_scene(const mailbox_frame *f, GLuint tex, float tex_w, float te
 	glUniform1i(glGetUniformLocation(prog, "u_panel"), g_matrix_on);
 	if (prog == g_prog_sharp)
 		glUniform2f(glGetUniformLocation(prog, "u_scale"),
-		            (float)f->dst.w / (float)f->w * zoom,
-		            (float)f->dst.h / (float)f->h * zoom);
-	/* dst may reach past the surface (fill, overscale): GL clips it. */
-	draw_quad((float)f->dst.x, (float)f->dst.y, (float)f->dst.w, (float)f->dst.h,
-	          (float)f->w, (float)f->h, turned);
+		            (float)at.w / (float)f->w, (float)at.h / (float)f->h);
+	if (tv) {
+		/* The whole viewport is the game's; GL counts lines from below */
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(clip.x, tv->mode.vdisplay - clip.y - clip.h, clip.w, clip.h);
+		glViewport(at.x, tv->mode.vdisplay - at.y - at.h, at.w, at.h);
+		draw_quad(0, 0, (float)g_surface_w, (float)g_surface_h,
+		          (float)f->w, (float)f->h, false);
+		glDisable(GL_SCISSOR_TEST);
+		glViewport(tv->x, tv->y, tv->w, tv->h);
+	} else {
+		/* dst may reach past the surface (fill, overscale): GL clips it. */
+		draw_quad((float)at.x, (float)at.y, (float)at.w, (float)at.h,
+		          (float)f->w, (float)f->h, turned);
+	}
 
 	/* Alpha in the target stays 1 whatever is blended over it: the scanout
 	 * format carries alpha, and this display controller is not trusted to
@@ -971,7 +990,7 @@ static void draw_scene(const mailbox_frame *f, GLuint tex, float tex_w, float te
 
 		glBindTexture(GL_TEXTURE_2D, g_overlay_tex);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-		                zoom != 1.0f ? GL_LINEAR : GL_NEAREST);
+		                tv ? GL_LINEAR : GL_NEAREST);
 		glUseProgram(g_prog_plain);
 		glUniform1i(glGetUniformLocation(g_prog_plain, "u_tex"), 0);
 		glUniform2f(glGetUniformLocation(g_prog_plain, "u_size"),
@@ -1323,7 +1342,7 @@ static bool capture_front(int front, const char *path)
 	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
 	glViewport(0, 0, g_surface_w, g_surface_h);
 
-	draw_scene(&g_frames[front], frame_texture(front), frame_w(front), frame_h(front), false, false, 0, 0, 0, false, false, 1.0f);
+	draw_scene(&g_frames[front], frame_texture(front), frame_w(front), frame_h(front), false, false, 0, 0, 0, false, false, NULL);
 	glReadPixels(0, 0, g_surface_w, g_surface_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1425,7 +1444,7 @@ static void *present_thread(void *arg)
 		draw_scene(&g_frames[frame], frame_texture(frame), frame_w(frame),
 		           frame_h(frame), ov_live, osd_live, osd_kind, osd_level,
 		           osd_max, lowbat, g_turned && !g_hdmi.up,
-		           g_hdmi.up ? (float)g_hdmi.h / (float)g_surface_h : 1.0f);
+		           g_hdmi.up ? &g_hdmi : NULL);
 		eglSwapBuffers(g_egl_display, eglGetCurrentSurface(EGL_DRAW));
 		if (g_present_debug) {
 			static int n;
@@ -1509,6 +1528,11 @@ static void say_frame(int w, int h, size_t pitch, const char *fmt, diatom_rect d
 	          filter == DIATOM_FILTER_SHARP ? "sharp" : "nearest");
 }
 
+void diatom_port_tv(const diatom_tv *tv)
+{
+	g_tv = *tv;
+}
+
 void diatom_port_present(const void *src, int w, int h, size_t pitch,
                          diatom_pixfmt fmt, diatom_rect dst, diatom_filter filter)
 {
@@ -1542,6 +1566,7 @@ void diatom_port_present(const void *src, int w, int h, size_t pitch,
 	f->fmt = fmt;
 	f->dst = dst;
 	f->filter = filter;
+	f->tv = g_tv;
 	mailbox_put(i);
 }
 
@@ -1586,6 +1611,7 @@ void diatom_port_gl_present(int w, int h, diatom_rect dst, diatom_filter filter)
 	f->h = h;
 	f->dst = dst;
 	f->filter = filter;
+	f->tv = g_tv;
 	mailbox_put(i);
 }
 

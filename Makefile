@@ -106,7 +106,7 @@ ifneq ($(filter pixel2 rk3566,$(PORT)),)
 endif
 
 .PHONY: all clean check check-seam check-proto check-port check-save check-options check-core \
-        check-cheevos check-rewind check-asan stub run-stub
+        check-cheevos check-rewind check-scale check-asan stub run-stub
 
 all: $(BIN)
 
@@ -138,7 +138,7 @@ $(BUILD)/%.o: %.c
 # backend exists. Cheap to check, so check it.
 # Mechanical checks, each guarding a rule that decays the moment nothing fails
 # when it is broken: check-seam has held since day one for exactly that reason.
-check: check-seam check-cheevos check-proto check-port check-stateplane check-save check-options check-core check-rewind
+check: check-seam check-cheevos check-proto check-port check-stateplane check-save check-options check-core check-rewind check-scale
 
 # The checks that run without SDL, built with AddressSanitizer and
 # UndefinedBehaviorSanitizer into build/asan, so an overrun, a use after free
@@ -277,6 +277,17 @@ $(REWIND_TEST): test/rewind_test.c src/rewind.c src/diatom.h
 	@mkdir -p $(BUILD)
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -O2 \
 	      -Iinclude -Isrc -o $@ test/rewind_test.c -lpthread
+
+# Where a game goes on a television
+SCALE_TEST := $(BUILD)/scale-test
+
+check-scale: $(SCALE_TEST)
+	@./$(SCALE_TEST)
+
+$(SCALE_TEST): test/scale_test.c src/scale.c src/diatom.h include/diatom_port.h
+	@mkdir -p $(BUILD)
+	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -O2 \
+	      -Iinclude -Isrc -o $@ test/scale_test.c src/scale.c -lm
 
 $(OPTIONS_TEST): test/options_test.c src/options.c src/diatom.h
 	@mkdir -p $(BUILD)

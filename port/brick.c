@@ -2007,3 +2007,6 @@ void diatom_port_fast_clock(bool on)
 		diatom_port_log(DIATOM_LOG_WARN, "brick: could not set the CPU's clock");
 	}
 }
+
+/* No output for a television */
+void diatom_port_tv(const diatom_tv *tv) { (void)tv; }

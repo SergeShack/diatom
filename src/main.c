@@ -641,6 +641,7 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: diatom --core <core.so> --rom <file> [--system <dir>] [--save <dir>]\n"
 		"              [--display <mode>] [--filter nearest|sharp]\n"
+		"              [--tv original|wide|full]\n"
 		"              [--channels stereo|mono|left|right]\n"
 		"              [--load-state <file>] [--state-on-exit <file>]\n"
 		"              [--firmware <name>]  required in --system, checked first\n"
@@ -665,6 +666,32 @@ static const char *filter_name(diatom_filter f)
 	return f == DIATOM_FILTER_SHARP ? "sharp" : "nearest";
 }
 
+/* The picture on a television, which only the port knows the size of. Held
+ * across sessions; the rest of it is the display mode's and the game's. */
+static diatom_tv_shape g_tv;
+
+static void tv_apply(void)
+{
+	diatom_scale_mode m = diatom_modes[g_mode].mode;
+	diatom_tv tv;
+
+	tv.shape     = g_tv;
+	tv.stretches = m == DIATOM_SCALE_STRETCH;
+	tv.fills     = tv.stretches || m == DIATOM_SCALE_ASPECT_FIT;
+	tv.aspect    = g_base_aspect > 0.0 ? g_base_aspect
+	             : g_base_h > 0 ? (double)g_base_w / (double)g_base_h : 0.0;
+	diatom_port_tv(&tv);
+}
+
+static bool tv_named(const char *name)
+{
+	int i;
+
+	for (i = 0; i < 3; i++)
+		if (!strcmp(diatom_tv_names[i], name)) { g_tv = (diatom_tv_shape)i; return true; }
+	return false;
+}
+
 static void apply_display(int mode, diatom_filter filter)
 {
 	g_mode   = mode;
@@ -676,6 +703,7 @@ static void apply_display(int mode, diatom_filter filter)
 	       g_dst.w, g_dst.h, g_dst.x, g_dst.y, diatom_modes[mode].note);
 	fflush(stdout);
 	diatom_env_picture(g_dst);
+	tv_apply();
 
 	/* Reported from the ONE place the mode ever changes, so a launcher hears
 	 * about it whether it asked or the rect settled underneath it. `rect=` is
@@ -1193,6 +1221,25 @@ static void gun_set(const diatom_msg *m)
 	gun_emit();
 }
 
+/* ---- the television ---------------------------------------------------------
+ *
+ * The picture's shape on a screen plugged in. The launcher decides, for every
+ * game alike. Held like the gun, and there from the next frame. */
+static void tv_emit(void)
+{
+	diatom_proto_send("TV\tmode=%s", diatom_tv_names[g_tv]);
+}
+
+static void tv_set(const diatom_msg *m)
+{
+	if (!tv_named(m->dmode)) {
+		diatom_proto_send("ERROR\tcode=bad_tv\tmsg=%s", m->dmode);
+		return;
+	}
+	tv_apply();
+	tv_emit();
+}
+
 /* ---- channels ------------------------------------------------------------
  *
  * Which ears hear what, for a player who hears with one. The launcher decides
@@ -1334,6 +1381,8 @@ static bool state_plane_msg(const diatom_msg *m)
 	case DIATOM_MSG_SETPLAYER2: player2_set(m);  return true;
 	case DIATOM_MSG_GUN:        gun_emit();      return true;
 	case DIATOM_MSG_SETGUN:     gun_set(m);      return true;
+	case DIATOM_MSG_TV:         tv_emit();       return true;
+	case DIATOM_MSG_SETTV:      tv_set(m);       return true;
 	case DIATOM_MSG_CHANNELS:    channels_emit();  return true;
 	case DIATOM_MSG_SETCHANNELS: channels_set(m);  return true;
 	case DIATOM_MSG_PREMAP:
@@ -2368,6 +2417,10 @@ int main(int argc, char **argv)
 		 * fallback: a player who hears with one ear should not lose half a
 		 * game's sound because the resident one was not there. */
 		else if (!strcmp(argv[i], "--channels") && i + 1 < argc) channels = argv[++i];
+		else if (!strcmp(argv[i], "--tv") && i + 1 < argc) {
+			if (!tv_named(argv[++i]))
+				fprintf(stderr, "diatom: unknown television mode '%s'\n", argv[i]);
+		}
 		else if (!strcmp(argv[i], "--socket") && i + 1 < argc) sock = argv[++i];
 		else if (!strcmp(argv[i], "--cores") && i + 1 < argc) cores_dir = argv[++i];
 		else if (!strcmp(argv[i], "--list-options")) list_options = true;

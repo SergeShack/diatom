@@ -388,6 +388,33 @@ void diatom_port_level_shown(diatom_level_kind kind, int pos, int positions);
  * of its own implements this as a no-op and is correct. */
 void diatom_port_low_battery(bool on, bool blink);
 
+/* How a game's picture sits on a television, whose screen is wider than the
+ * panel, from the frames presented after this call. `fills` says the display
+ * mode uses the whole surface, by stretching or in the game's own shape, and
+ * so has a shape on the television of its own; the others look there as they
+ * do on the surface. `aspect` is the game's own. A port with no such output
+ * ignores it. */
+typedef enum {
+	DIATOM_TV_ORIGINAL,     /* the game's shape, at the screen's full height */
+	DIATOM_TV_WIDE,         /* 14:9, halfway */
+	DIATOM_TV_FULL          /* 16:9 */
+} diatom_tv_shape;
+
+typedef struct {
+	diatom_tv_shape shape;
+	bool            fills, stretches;
+	double          aspect;
+} diatom_tv;
+
+void diatom_port_tv(const diatom_tv *tv);
+
+/* The host's, for such a port (src/scale.c). Where a game goes on a television of tv_w by tv_h, in its pixels. `dst` is
+ * its rect on the surface; `clip` is what may be drawn, as a cropped picture
+ * is larger. */
+diatom_rect diatom_tv_rect(const diatom_tv *tv, diatom_rect dst,
+                           int surf_w, int surf_h, int tv_w, int tv_h,
+                           diatom_rect *clip);
+
 /* Hold the CPU at its top clock, or give the clock back to the governor. The
  * host says true while a game runs fast, and false at 1x, in the menu, at the
  * end of a session and once at start, which clears a hold a crashed Diatom

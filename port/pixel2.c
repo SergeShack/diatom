@@ -1815,3 +1815,6 @@ void diatom_port_log(diatom_log_level lvl, const char *msg)
 	static const char *tag[] = { "debug", "info", "warn", "error" };
 	fprintf(stderr, "[%s] %s\n", tag[lvl], msg);
 }
+
+/* No output for a television */
+void diatom_port_tv(const diatom_tv *tv) { (void)tv; }

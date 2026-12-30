@@ -201,6 +201,8 @@ static void parse_line(char *line, diatom_msg *out)
 	else if (!strcmp(field, "SETPLAYER2"))    out->kind = DIATOM_MSG_SETPLAYER2;
 	else if (!strcmp(field, "GUN"))           out->kind = DIATOM_MSG_GUN;
 	else if (!strcmp(field, "SETGUN"))        out->kind = DIATOM_MSG_SETGUN;
+	else if (!strcmp(field, "TV"))            out->kind = DIATOM_MSG_TV;
+	else if (!strcmp(field, "SETTV"))         out->kind = DIATOM_MSG_SETTV;
 	else {
 		log_(DIATOM_LOG_WARN, "proto: ignoring unknown verb '%s'", field);
 		out->kind = DIATOM_MSG_NONE;
@@ -386,7 +388,9 @@ diatom_msg_kind diatom_proto_poll(diatom_msg *out, int timeout_ms, bool running)
 		 * whether the button will answer. */
 		/* proto=13 adds the light gun. Additive: an old Diatom ignores SETGUN
 		 * and the game has its pad, as before. */
-		diatom_proto_send("READY\tproto=13\tstate=%s", running ? "running" : "idle");
+		/* proto=14 adds the picture's shape on a television. Additive: an old
+		 * Diatom ignores SETTV and shows every game at 4:3 there. */
+		diatom_proto_send("READY\tproto=14\tstate=%s", running ? "running" : "idle");
 		/* A displaced launcher is a vanished one, and every loop already
 		 * knows what that means - the in-game menu resumes the game. Said
 		 * after READY, so the new launcher hears where things stand first. */

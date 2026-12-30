@@ -250,6 +250,8 @@ typedef enum {
 	DIATOM_MSG_SETPLAYER2,   /* make it that, or player 1 again: `on` */
 	DIATOM_MSG_GUN,          /* report whether the touchscreen is a light gun */
 	DIATOM_MSG_SETGUN,       /* make it one, or put the pad back: `on` */
+	DIATOM_MSG_TV,           /* report the picture's shape on a television */
+	DIATOM_MSG_SETTV,        /* set it: `dmode` = original | wide | full */
 	/* The launcher went away - or was displaced by a newer one, which means
 	 * the same thing. The game keeps running. */
 	DIATOM_MSG_HANGUP
@@ -289,7 +291,8 @@ typedef struct {
 	char device[128];
 	char dmode[32];        /* SETDISPLAY: a name from diatom_modes[].
 	                        * SETCHANNELS: one from diatom_channels_names[].
-	                        * Both arrive as `mode=`, so one slot. */
+	                        * SETTV: one from diatom_tv_names[].
+	                        * All arrive as `mode=`, so one slot. */
 	char dfilter[16];      /* SETDISPLAY: nearest | sharp */
 	int  index, count;     /* SETLEVEL: `count` is POSITIONS, not a max index.
 	                        * OVERLAY: `count` is the duration in ms, sent as
@@ -376,6 +379,8 @@ typedef enum {
 
 diatom_rect diatom_scale_rect(diatom_scale_mode mode, int src_w, int src_h,
                               double aspect, int surf_w, int surf_h);
+
+extern const char *const diatom_tv_names[3];   /* by diatom_tv_shape */
 
 /* Mode and filter are independent axes, cycled independently on device. They
  * were briefly modeled as a flat list of (mode, filter) presets on the

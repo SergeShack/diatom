@@ -15,6 +15,8 @@
  */
 #include "diatom.h"
 
+#include <math.h>
+
 /* The comparison set, in cycle order on device. Ordered by how much of the
  * panel gets used, so stepping through is a single monotonic story rather than
  * a shuffle: boxed, boxed-but-shape-correct, shape-correct, that cropped to
@@ -148,4 +150,48 @@ diatom_rect diatom_scale_rect(diatom_scale_mode mode, int src_w, int src_h,
 	}
 
 	return centered(src_w, src_h, surf_w, surf_h);
+}
+
+const char *const diatom_tv_names[3] = { "original", "wide", "full" };
+
+/* The largest rect of that shape in the middle of the television */
+static diatom_rect tv_box(double a, int tv_w, int tv_h)
+{
+	int w = (int)((double)tv_h * a + 0.5);
+
+	if (w <= tv_w) return centered(w, tv_h, tv_w, tv_h);
+	return centered(tv_w, (int)((double)tv_w / a + 0.5), tv_w, tv_h);
+}
+
+/* Stretch fills a 4:3 panel, so on a television it is 4:3 for every console
+ * that was played on one, whatever their cores make of their pixels: those say
+ * 1.2 to 1.43. A handheld's game, narrower or wider than that, has the
+ * handheld's own shape. */
+#define TV_CONSOLE_MIN 1.17
+#define TV_CONSOLE_MAX 1.46
+
+diatom_rect diatom_tv_rect(const diatom_tv *tv, diatom_rect dst,
+                           int surf_w, int surf_h, int tv_w, int tv_h,
+                           diatom_rect *clip)
+{
+	double surf = (double)surf_w / (double)surf_h, a = surf;
+	diatom_rect box, r;
+
+	if (tv->shape == DIATOM_TV_WIDE)      a = 14.0 / 9.0;
+	else if (tv->shape == DIATOM_TV_FULL) a = 16.0 / 9.0;
+	else if (tv->fills && tv->aspect > 0.0 &&
+	         !(tv->stretches && tv->aspect > TV_CONSOLE_MIN && tv->aspect < TV_CONSOLE_MAX))
+		a = tv->aspect;
+	/* No wider than the screen itself: on a 4:3 one there is nothing to fill */
+	if (tv->shape != DIATOM_TV_ORIGINAL && a > (double)tv_w / tv_h)
+		a = (double)tv_w / tv_h;
+	*clip = box = tv_box(a, tv_w, tv_h);
+	if (tv->fills) return box;
+
+	/* The surface, with what the display mode made of it, over the box */
+	r.x = box.x + (int)lround((double)dst.x * box.w / surf_w);
+	r.y = box.y + (int)lround((double)dst.y * box.h / surf_h);
+	r.w = (int)lround((double)dst.w * box.w / surf_w);
+	r.h = (int)lround((double)dst.h * box.h / surf_h);
+	return r;
 }
